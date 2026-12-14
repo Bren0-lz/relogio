@@ -1,0 +1,1656 @@
+#include "watch_ui.h"
+
+#include "application.h"
+#include "assets/lang_config.h"
+#include "settings.h"
+#include "ssid_manager.h"
+
+#include <esp_app_desc.h>
+#include <esp_heap_caps.h>
+#include <esp_log.h>
+#include <esp_lvgl_port.h>
+#include <esp_system.h>
+#include <esp_netif.h>
+#include <esp_wifi.h>
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+
+#define TAG "WatchUi"
+
+LV_FONT_DECLARE(font_noto_sans_basic_30_4);
+LV_FONT_DECLARE(font_noto_sans_basic_20_4);
+
+#define FONT_TEXT (&font_noto_sans_basic_30_4)
+#define FONT_SMALL (&font_noto_sans_basic_20_4)
+// Algarismos grandes gerados no tamanho final (lv_font_conv, Montserrat Medium). Ampliar a fonte
+// de 48 px com transform_scale obrigava o LVGL a desenhar numa camada e reescalar a cada quadro.
+LV_FONT_DECLARE(font_watch_digits_96);
+LV_FONT_DECLARE(font_watch_digits_84);
+#define FONT_CLOCK (&font_watch_digits_96)
+#define FONT_DIGITS (&font_watch_digits_84)
+
+namespace {
+
+constexpr uint32_t kColorBg = 0x000000;
+constexpr uint32_t kColorCard = 0x1A1A1A;
+constexpr uint32_t kColorMuted = 0x8A8A8A;
+constexpr uint32_t kColorTrack = 0x262626;
+constexpr uint32_t kColorListen = 0x4ADE80;
+constexpr uint32_t kColorBusy = 0x60A5FA;
+constexpr uint32_t kColorDanger = 0xF87171;
+
+struct SolarOption {
+    const char* name;
+    uint32_t color;
+};
+constexpr SolarOption kSolarOptions[] = {
+    {"Verde", 0x4ADE80},
+    {"Âmbar", 0xFBBF24},
+    {"Coral", 0xFB7185},
+    {"Branco", 0xF5F5F5},
+};
+constexpr int kSolarCount = sizeof(kSolarOptions) / sizeof(kSolarOptions[0]);
+
+constexpr int kScreenOffOptions[] = {15, 30, 60, 120, 0};
+constexpr int kScreenOffCount = sizeof(kScreenOffOptions) / sizeof(kScreenOffOptions[0]);
+
+constexpr const char* kWeekdays[] = {"Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"};
+
+constexpr int kTimerMaxS = 99 * 60 + 59;
+constexpr int kRingSeconds = 30;
+constexpr int64_t kConfirmUs = 3 * 1000 * 1000;
+
+// Trava do LVGL para chamadas de fora da task do LVGL (o mutex é recursivo).
+class UiLock {
+public:
+    UiLock() : locked_(lvgl_port_lock(0)) {}
+    ~UiLock() {
+        if (locked_) {
+            lvgl_port_unlock();
+        }
+    }
+
+private:
+    bool locked_;
+};
+
+lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color, const char* text) {
+    lv_obj_t* label = lv_label_create(parent);
+    lv_obj_set_style_text_font(label, font, 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
+    lv_label_set_text(label, text);
+    return label;
+}
+
+lv_obj_t* MakeButton(lv_obj_t* parent, const char* text, int w, int h, lv_obj_t** label_out,
+                     uint32_t bg = kColorCard) {
+    lv_obj_t* btn = lv_button_create(parent);
+    lv_obj_set_size(btn, w, h);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(btn, h / 2, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_set_style_border_width(btn, 0, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(0x333333), LV_STATE_PRESSED);
+    lv_obj_t* label = MakeLabel(btn, FONT_SMALL, 0xFFFFFF, text);
+    lv_obj_center(label);
+    if (label_out) {
+        *label_out = label;
+    }
+    return btn;
+}
+
+// Só mexe no texto se mudou (evita redesenhar a tela à toa).
+void SetText(lv_obj_t* label, const char* text) {
+    const char* old = lv_label_get_text(label);
+    if (old == nullptr || strcmp(old, text) != 0) {
+        lv_label_set_text(label, text);
+    }
+}
+
+void SetTextFmt(lv_obj_t* label, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void SetTextFmt(lv_obj_t* label, const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    SetText(label, buf);
+}
+
+void PrepareTile(lv_obj_t* tile) {
+    lv_obj_set_style_bg_opa(tile, LV_OPA_TRANSP, 0);
+    lv_obj_set_scrollbar_mode(tile, LV_SCROLLBAR_MODE_OFF);
+}
+
+// Objeto decorativo: não recebe toque e passa o clique para o pai.
+void Passive(lv_obj_t* obj) {
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(obj, LV_OBJ_FLAG_EVENT_BUBBLE);
+}
+
+bool TimeValid(struct tm& out) {
+    time_t now = time(nullptr);
+    localtime_r(&now, &out);
+    return out.tm_year >= 2024 - 1900;
+}
+
+void FormatMmSs(char* buf, size_t len, int seconds) {
+    if (seconds < 0) {
+        seconds = 0;
+    }
+    if (seconds >= 3600) {
+        snprintf(buf, len, "%d:%02d:%02d", seconds / 3600, (seconds / 60) % 60, seconds % 60);
+    } else {
+        snprintf(buf, len, "%02d:%02d", seconds / 60, seconds % 60);
+    }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------
+// Construção
+
+WatchUi::WatchUi(WatchHost* host, int width, int height)
+    : host_(host), width_(width), height_(height) {
+    LoadSettings();
+
+    screen_ = lv_obj_create(nullptr);
+    lv_obj_set_style_bg_color(screen_, lv_color_hex(kColorBg), 0);
+    lv_obj_set_style_bg_opa(screen_, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_font(screen_, FONT_TEXT, 0);
+    lv_obj_set_style_text_color(screen_, lv_color_white(), 0);
+    lv_obj_set_scrollbar_mode(screen_, LV_SCROLLBAR_MODE_OFF);
+
+    tileview_ = lv_tileview_create(screen_);
+    lv_obj_set_size(tileview_, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_opa(tileview_, LV_OPA_TRANSP, 0);
+    lv_obj_set_scrollbar_mode(tileview_, LV_SCROLLBAR_MODE_OFF);
+
+    tile_apps_ = lv_tileview_add_tile(tileview_, 0, 0, LV_DIR_RIGHT);
+    tile_clock_ = lv_tileview_add_tile(tileview_, 1, 0, LV_DIR_HOR);
+    tile_milla_ = lv_tileview_add_tile(tileview_, 2, 0, LV_DIR_LEFT);
+    for (lv_obj_t* t : {tile_apps_, tile_clock_, tile_milla_}) {
+        PrepareTile(t);
+    }
+
+    // Apps em tela cheia (por cima das páginas, escondidos até abrir pela grade).
+    app_timer_ = CreateAppScreen(&tile_timer_);
+    app_stopwatch_ = CreateAppScreen(&tile_stopwatch_);
+    app_system_ = CreateAppScreen(&tile_system_);
+    app_settings_ = CreateAppScreen(&tile_settings_);
+    lv_obj_add_event_cb(
+        tileview_,
+        [](lv_event_t* e) {
+            auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+            self->UpdateDots();
+            self->sys_ticks_ = 0;
+        },
+        LV_EVENT_VALUE_CHANGED, this);
+
+    RegisterApps();
+    BuildApps();
+    BuildClock();
+    BuildMilla();
+    BuildTimer();
+    BuildStopwatch();
+    BuildSystem();
+    BuildSettings();
+    BuildDots();
+
+    // Começa sempre na tela principal (relógio).
+    lv_tileview_set_tile(tileview_, tile_clock_, LV_ANIM_OFF);
+    lv_screen_load(screen_);
+
+    esp_timer_create_args_t args = {};
+    args.callback = [](void* arg) { static_cast<WatchUi*>(arg)->OnCountdownTick(); };
+    args.arg = this;
+    args.dispatch_method = ESP_TIMER_TASK;
+    args.name = "watch_countdown";
+    args.skip_unhandled_events = true;
+    ESP_ERROR_CHECK(esp_timer_create(&args, &countdown_timer_));
+
+    ui_timer_ = lv_timer_create(
+        [](lv_timer_t* t) { static_cast<WatchUi*>(lv_timer_get_user_data(t))->Tick(); }, 250,
+        this);
+
+    UpdateClock(true);
+    UpdateFace();
+    UpdateTimerPage();
+    UpdateStopwatchPage();
+    UpdateDots();
+
+    ESP_LOGI(TAG, "Watch UI created (Solar Minimal + Milla Full Face, screen_off=%lus)",
+             (unsigned long)screen_off_s_);
+}
+
+WatchUi::~WatchUi() {
+    if (countdown_timer_) {
+        esp_timer_stop(countdown_timer_);
+        esp_timer_delete(countdown_timer_);
+    }
+    if (ui_timer_) {
+        lv_timer_delete(ui_timer_);
+    }
+}
+
+void WatchUi::LoadSettings() {
+    Settings settings("watch");
+    screen_off_s_ = settings.GetInt("screen_off_s", 30);
+    usb_awake_ = settings.GetBool("usb_awake", true);
+    solar_mode_ = settings.GetInt("solar_mode", 1);
+    if (solar_mode_ < 0 || solar_mode_ >= kSolarCount) {
+        solar_mode_ = 1;
+    }
+    if (screen_off_s_ < 0) {
+        screen_off_s_ = 30;
+    }
+}
+
+void WatchUi::SaveSettings() {
+    Settings settings("watch", true);
+    settings.SetInt("screen_off_s", screen_off_s_);
+    settings.SetBool("usb_awake", usb_awake_);
+    settings.SetInt("solar_mode", solar_mode_);
+}
+
+lv_color_t WatchUi::SolarColor() const {
+    return lv_color_hex(kSolarOptions[solar_mode_].color);
+}
+
+// Ícones da grade de apps. Apps novos entram aqui e abrem em tela cheia (OpenApp).
+void WatchUi::RegisterApps() {
+    apps_ = {
+        {"Timer", LV_SYMBOL_BELL, 0xF59E0B, [this]() { OpenApp(app_timer_); }},
+        {"Cronômetro", LV_SYMBOL_PLAY, 0x10B981, [this]() { OpenApp(app_stopwatch_); }},
+        {"Sistema", LV_SYMBOL_LIST, 0x3B82F6, [this]() { OpenApp(app_system_); }},
+        {"Configurações", LV_SYMBOL_SETTINGS, 0x6B7280, [this]() { OpenApp(app_settings_); }},
+        {"Atualizar", LV_SYMBOL_DOWNLOAD, 0x0EA5E9, [this]() { OpenOta(); }},
+    };
+}
+
+void WatchUi::BuildApps() {
+    lv_obj_t* title = MakeLabel(tile_apps_, FONT_TEXT, 0xFFFFFF, "Apps");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 26);
+
+    // Grade de 3 colunas; rola na vertical quando houver mais apps do que cabem.
+    apps_grid_ = lv_obj_create(tile_apps_);
+    lv_obj_remove_style_all(apps_grid_);
+    lv_obj_set_size(apps_grid_, width_ - 20, height_ - 120);
+    lv_obj_align(apps_grid_, LV_ALIGN_TOP_MID, 0, 80);
+    lv_obj_set_flex_flow(apps_grid_, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_flex_align(apps_grid_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_row(apps_grid_, 18, 0);
+    lv_obj_set_scroll_dir(apps_grid_, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(apps_grid_, LV_SCROLLBAR_MODE_OFF);
+
+    const int cell_w = (width_ - 20) / 3;
+    for (size_t i = 0; i < apps_.size(); i++) {
+        const AppEntry& app = apps_[i];
+        lv_obj_t* cell = lv_obj_create(apps_grid_);
+        lv_obj_remove_style_all(cell);
+        lv_obj_set_size(cell, cell_w, 136);
+        lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(cell, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+
+        lv_obj_t* icon = lv_obj_create(cell);
+        lv_obj_remove_style_all(icon);
+        lv_obj_set_size(icon, 92, 92);
+        lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 0);
+        lv_obj_set_style_radius(icon, 28, 0);
+        lv_obj_set_style_bg_color(icon, lv_color_hex(app.color), 0);
+        lv_obj_set_style_bg_opa(icon, LV_OPA_COVER, 0);
+        Passive(icon);
+        lv_obj_t* sym = MakeLabel(icon, &lv_font_montserrat_48, 0xFFFFFF, app.symbol);
+        lv_obj_center(sym);
+        Passive(sym);
+
+        lv_obj_t* name = MakeLabel(cell, FONT_SMALL, 0xE5E5E5, app.name);
+        lv_obj_set_width(name, cell_w);
+        lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(name, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, 0);
+        Passive(name);
+
+        lv_obj_add_event_cb(
+            cell,
+            [](lv_event_t* e) {
+                auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+                lv_obj_t* target = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+                size_t index = (size_t)(uintptr_t)lv_obj_get_user_data(target);
+                if (index < self->apps_.size() && self->apps_[index].open) {
+                    self->apps_[index].open();
+                }
+            },
+            LV_EVENT_CLICKED, this);
+        lv_obj_set_user_data(cell, (void*)(uintptr_t)i);
+    }
+}
+
+void WatchUi::BuildClock() {
+    solar_arc_ = lv_arc_create(tile_clock_);
+    lv_obj_set_size(solar_arc_, 370, 370);
+    lv_obj_align(solar_arc_, LV_ALIGN_CENTER, 0, -6);
+    lv_arc_set_bg_angles(solar_arc_, 135, 45);
+    lv_arc_set_range(solar_arc_, 0, 24 * 60);
+    lv_arc_set_value(solar_arc_, 0);
+    lv_obj_remove_style(solar_arc_, nullptr, LV_PART_KNOB);
+    Passive(solar_arc_);
+    lv_obj_set_style_arc_width(solar_arc_, 8, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(solar_arc_, lv_color_hex(kColorTrack), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(solar_arc_, 8, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(solar_arc_, SolarColor(), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(solar_arc_, true, LV_PART_INDICATOR);
+
+    clock_battery_label_ = MakeLabel(tile_clock_, FONT_SMALL, kColorMuted, "");
+    lv_obj_align(clock_battery_label_, LV_ALIGN_TOP_MID, 0, 14);
+
+    greeting_label_ = MakeLabel(tile_clock_, FONT_SMALL, kColorMuted, "");
+    lv_obj_align(greeting_label_, LV_ALIGN_CENTER, 0, -100);
+
+    clock_label_ = MakeLabel(tile_clock_, FONT_CLOCK, 0xFFFFFF, "--:--");
+    lv_obj_align(clock_label_, LV_ALIGN_CENTER, 0, -12);
+
+    date_label_ = MakeLabel(tile_clock_, FONT_TEXT, kSolarOptions[solar_mode_].color, "");
+    lv_obj_align(date_label_, LV_ALIGN_CENTER, 0, 78);
+
+    clock_timer_label_ = MakeLabel(tile_clock_, FONT_SMALL, kColorMuted, "");
+    lv_obj_align(clock_timer_label_, LV_ALIGN_CENTER, 0, 128);
+}
+
+void WatchUi::BuildMilla() {
+    face_ = lv_obj_create(tile_milla_);
+    lv_obj_remove_style_all(face_);
+    lv_obj_set_size(face_, 340, 300);
+    lv_obj_align(face_, LV_ALIGN_CENTER, 0, -50);
+    lv_obj_add_flag(face_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(
+        face_,
+        [](lv_event_t* e) { Application::GetInstance().ToggleChatState(); },
+        LV_EVENT_CLICKED, this);
+
+    auto make_eye = [this](int x) {
+        lv_obj_t* eye = lv_obj_create(face_);
+        lv_obj_remove_style_all(eye);
+        lv_obj_set_style_bg_opa(eye, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(eye, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_size(eye, 70, 110);
+        lv_obj_align(eye, LV_ALIGN_CENTER, x, -40);
+        Passive(eye);
+        return eye;
+    };
+    eye_l_ = make_eye(-80);
+    eye_r_ = make_eye(80);
+
+    mouth_arc_ = lv_arc_create(face_);
+    lv_obj_set_size(mouth_arc_, 130, 130);
+    lv_obj_align(mouth_arc_, LV_ALIGN_CENTER, 0, 30);
+    lv_obj_remove_style(mouth_arc_, nullptr, LV_PART_KNOB);
+    lv_obj_set_style_arc_opa(mouth_arc_, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(mouth_arc_, 12, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(mouth_arc_, true, LV_PART_INDICATOR);
+    lv_arc_set_bg_angles(mouth_arc_, 0, 360);
+    lv_arc_set_mode(mouth_arc_, LV_ARC_MODE_NORMAL);
+    Passive(mouth_arc_);
+
+    mouth_flat_ = lv_obj_create(face_);
+    lv_obj_remove_style_all(mouth_flat_);
+    lv_obj_set_style_bg_opa(mouth_flat_, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(mouth_flat_, 6, 0);
+    lv_obj_set_size(mouth_flat_, 90, 12);
+    lv_obj_align(mouth_flat_, LV_ALIGN_CENTER, 0, 80);
+    Passive(mouth_flat_);
+
+    mouth_o_ = lv_obj_create(face_);
+    lv_obj_remove_style_all(mouth_o_);
+    lv_obj_set_style_border_width(mouth_o_, 10, 0);
+    lv_obj_set_style_border_opa(mouth_o_, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(mouth_o_, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_size(mouth_o_, 54, 64);
+    lv_obj_align(mouth_o_, LV_ALIGN_CENTER, 0, 82);
+    Passive(mouth_o_);
+
+    milla_status_ = MakeLabel(tile_milla_, FONT_TEXT, 0xFFFFFF, "Milla");
+    lv_obj_align(milla_status_, LV_ALIGN_CENTER, 0, 118);
+
+    milla_hint_ = MakeLabel(tile_milla_, FONT_SMALL, kColorMuted, "");
+    lv_obj_align(milla_hint_, LV_ALIGN_CENTER, 0, 156);
+
+    milla_text_ = MakeLabel(tile_milla_, FONT_SMALL, 0xD4D4D4, "");
+    lv_obj_set_width(milla_text_, width_ - 60);
+    lv_obj_set_style_text_align(milla_text_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(milla_text_, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(milla_text_, 84);
+    lv_obj_align(milla_text_, LV_ALIGN_BOTTOM_MID, 0, -36);
+}
+
+void WatchUi::BuildTimer() {
+    lv_obj_t* title = MakeLabel(tile_timer_, FONT_SMALL, kColorMuted, "Timer");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 28);
+
+    timer_label_ = MakeLabel(tile_timer_, FONT_DIGITS, 0xFFFFFF, "05:00");
+    lv_obj_align(timer_label_, LV_ALIGN_TOP_MID, 0, 100);
+
+    timer_info_ = MakeLabel(tile_timer_, FONT_SMALL, kColorMuted, "");
+    lv_obj_align(timer_info_, LV_ALIGN_TOP_MID, 0, 190);
+
+    timer_adjust_row_ = lv_obj_create(tile_timer_);
+    lv_obj_remove_style_all(timer_adjust_row_);
+    lv_obj_set_size(timer_adjust_row_, width_ - 30, 70);
+    lv_obj_align(timer_adjust_row_, LV_ALIGN_TOP_MID, 0, 240);
+    lv_obj_set_flex_flow(timer_adjust_row_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(timer_adjust_row_, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    struct Adj {
+        const char* text;
+        int delta;
+    };
+    static const Adj kAdj[] = {{"-1 min", -60}, {"+1 min", 60}, {"+5 min", 300}};
+    for (const auto& a : kAdj) {
+        lv_obj_t* b = MakeButton(timer_adjust_row_, a.text, 112, 62, nullptr);
+        lv_obj_set_user_data(b, (void*)(intptr_t)a.delta);
+        lv_obj_add_event_cb(
+            b,
+            [](lv_event_t* e) {
+                auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+                auto btn = static_cast<lv_obj_t*>(lv_event_get_target(e));
+                self->TimerAdjust((int)(intptr_t)lv_obj_get_user_data(btn));
+            },
+            LV_EVENT_CLICKED, this);
+    }
+
+    lv_obj_t* main_btn = MakeButton(tile_timer_, "Iniciar", 200, 72, &timer_main_btn_label_,
+                                    0x14532D);
+    lv_obj_align(main_btn, LV_ALIGN_TOP_MID, 0, 330);
+    lv_obj_add_event_cb(
+        main_btn,
+        [](lv_event_t* e) { static_cast<WatchUi*>(lv_event_get_user_data(e))->TimerMainButton(); },
+        LV_EVENT_CLICKED, this);
+
+    timer_stop_btn_ = MakeButton(tile_timer_, "Parar", 200, 62, nullptr, 0x7F1D1D);
+    lv_obj_align(timer_stop_btn_, LV_ALIGN_TOP_MID, 0, 414);
+    lv_obj_add_event_cb(
+        timer_stop_btn_,
+        [](lv_event_t* e) {
+            auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+            self->TimerCancel();
+        },
+        LV_EVENT_CLICKED, this);
+}
+
+void WatchUi::BuildStopwatch() {
+    lv_obj_t* title = MakeLabel(tile_stopwatch_, FONT_SMALL, kColorMuted, "Cronômetro");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 28);
+
+    sw_label_ = MakeLabel(tile_stopwatch_, FONT_DIGITS, 0xFFFFFF, "00:00");
+    lv_obj_align(sw_label_, LV_ALIGN_CENTER, 0, -70);
+
+    sw_tenths_ = MakeLabel(tile_stopwatch_, FONT_TEXT, kColorMuted, ",0");
+    lv_obj_align(sw_tenths_, LV_ALIGN_CENTER, 0, 0);
+
+    lv_obj_t* main_btn = MakeButton(tile_stopwatch_, "Iniciar", 200, 72, &sw_main_btn_label_,
+                                    0x14532D);
+    lv_obj_align(main_btn, LV_ALIGN_CENTER, 0, 90);
+    lv_obj_add_event_cb(
+        main_btn,
+        [](lv_event_t* e) {
+            static_cast<WatchUi*>(lv_event_get_user_data(e))->StopwatchMainButton();
+        },
+        LV_EVENT_CLICKED, this);
+
+    lv_obj_t* reset_btn = MakeButton(tile_stopwatch_, "Zerar", 200, 62, nullptr);
+    lv_obj_align(reset_btn, LV_ALIGN_CENTER, 0, 176);
+    lv_obj_add_event_cb(
+        reset_btn,
+        [](lv_event_t* e) { static_cast<WatchUi*>(lv_event_get_user_data(e))->StopwatchReset(); },
+        LV_EVENT_CLICKED, this);
+}
+
+void WatchUi::BuildSystem() {
+    lv_obj_t* title = MakeLabel(tile_system_, FONT_SMALL, kColorMuted, "Sistema");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 28);
+
+    sys_label_ = MakeLabel(tile_system_, FONT_SMALL, 0xE5E5E5, "");
+    lv_obj_set_width(sys_label_, width_ - 60);
+    lv_obj_set_style_text_line_space(sys_label_, 10, 0);
+    lv_obj_align(sys_label_, LV_ALIGN_TOP_LEFT, 30, 80);
+}
+
+void WatchUi::BuildSettings() {
+    lv_obj_set_flex_flow(tile_settings_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(tile_settings_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_top(tile_settings_, 28, 0);
+    lv_obj_set_style_pad_bottom(tile_settings_, 90, 0);
+    lv_obj_set_style_pad_row(tile_settings_, 14, 0);
+    lv_obj_add_flag(tile_settings_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(tile_settings_, LV_DIR_VER);
+
+    MakeLabel(tile_settings_, FONT_TEXT, 0xFFFFFF, "Configurações");
+
+    auto row = [this](const char* name) {
+        lv_obj_t* r = lv_obj_create(tile_settings_);
+        lv_obj_remove_style_all(r);
+        lv_obj_set_size(r, width_ - 40, 76);
+        lv_obj_set_style_bg_color(r, lv_color_hex(kColorCard), 0);
+        lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(r, 22, 0);
+        lv_obj_set_style_pad_hor(r, 20, 0);
+        lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t* l = MakeLabel(r, FONT_SMALL, 0xFFFFFF, name);
+        lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
+        return r;
+    };
+    auto slider = [](lv_obj_t* parent, int min, int max, int value) {
+        lv_obj_t* s = lv_slider_create(parent);
+        lv_obj_set_size(s, 170, 14);
+        lv_slider_set_range(s, min, max);
+        lv_slider_set_value(s, value, LV_ANIM_OFF);
+        lv_obj_set_style_bg_color(s, lv_color_hex(kColorTrack), LV_PART_MAIN);
+        lv_obj_set_style_bg_color(s, lv_color_hex(0xFFFFFF), LV_PART_INDICATOR);
+        lv_obj_set_style_bg_color(s, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
+        lv_obj_set_style_pad_all(s, 6, LV_PART_KNOB);
+        lv_obj_set_ext_click_area(s, 20);
+        lv_obj_align(s, LV_ALIGN_RIGHT_MID, -8, 0);
+        return s;
+    };
+
+    // ---- Tela ----
+    SettingsSection("Tela");
+    lv_obj_t* r = row("Brilho");
+    lv_obj_t* s = slider(r, 5, 100, host_->WatchGetBrightness());
+    lv_obj_add_event_cb(
+        s,
+        [](lv_event_t* e) {
+            auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+            auto sl = static_cast<lv_obj_t*>(lv_event_get_target(e));
+            self->host_->WatchSetBrightness(lv_slider_get_value(sl));
+        },
+        LV_EVENT_VALUE_CHANGED, this);
+
+    r = row("Apagar tela");
+    lv_obj_t* b = MakeButton(r, "", 150, 54, &screen_off_btn_label_, 0x2A2A2A);
+    lv_obj_align(b, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_add_event_cb(
+        b,
+        [](lv_event_t* e) {
+            auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+            int idx = 0;
+            for (int i = 0; i < kScreenOffCount; i++) {
+                if (kScreenOffOptions[i] == self->screen_off_s_) {
+                    idx = i;
+                }
+            }
+            self->screen_off_s_ = kScreenOffOptions[(idx + 1) % kScreenOffCount];
+            self->SaveSettings();
+            self->UpdateSettingsLabels();
+            self->host_->WatchSettingsChanged();
+        },
+        LV_EVENT_CLICKED, this);
+
+    auto make_switch = [](lv_obj_t* parent, bool on) {
+        lv_obj_t* sw = lv_switch_create(parent);
+        lv_obj_set_size(sw, 80, 42);
+        lv_obj_align(sw, LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_set_style_bg_color(sw, lv_color_hex(kColorListen),
+                                  (lv_style_selector_t)LV_PART_INDICATOR | (lv_style_selector_t)LV_STATE_CHECKED);
+        if (on) {
+            lv_obj_add_state(sw, LV_STATE_CHECKED);
+        }
+        return sw;
+    };
+
+    r = row("Acesa no USB");
+    lv_obj_t* sw = make_switch(r, usb_awake_);
+    lv_obj_add_event_cb(
+        sw,
+        [](lv_event_t* e) {
+            auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+            auto obj = static_cast<lv_obj_t*>(lv_event_get_target(e));
+            self->usb_awake_ = lv_obj_has_state(obj, LV_STATE_CHECKED);
+            self->SaveSettings();
+            self->host_->WatchSettingsChanged();
+        },
+        LV_EVENT_VALUE_CHANGED, this);
+
+    r = row("Cor Solar");
+    b = MakeButton(r, "", 150, 54, &solar_btn_label_, 0x2A2A2A);
+    lv_obj_align(b, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_add_event_cb(
+        b,
+        [](lv_event_t* e) {
+            auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+            self->solar_mode_ = (self->solar_mode_ + 1) % kSolarCount;
+            self->SaveSettings();
+            lv_obj_set_style_arc_color(self->solar_arc_, self->SolarColor(), LV_PART_INDICATOR);
+            lv_obj_set_style_text_color(self->date_label_, self->SolarColor(), 0);
+            self->UpdateSettingsLabels();
+            self->UpdateFace();
+        },
+        LV_EVENT_CLICKED, this);
+
+    // ---- Som ----
+    SettingsSection("Som");
+    r = row("Volume");
+    s = slider(r, 0, 100, host_->WatchGetVolume());
+    lv_obj_add_event_cb(
+        s,
+        [](lv_event_t* e) {
+            auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+            auto sl = static_cast<lv_obj_t*>(lv_event_get_target(e));
+            self->host_->WatchSetVolume(lv_slider_get_value(sl));
+        },
+        LV_EVENT_VALUE_CHANGED, this);
+
+#if CONFIG_USE_DEVICE_AEC
+    r = row("Eco (AEC)");
+    sw = make_switch(r, Application::GetInstance().GetAecMode() != kAecOff);
+    lv_obj_add_event_cb(
+        sw,
+        [](lv_event_t* e) {
+            auto obj = static_cast<lv_obj_t*>(lv_event_get_target(e));
+            bool on = lv_obj_has_state(obj, LV_STATE_CHECKED);
+            auto& app = Application::GetInstance();
+            app.Schedule([on]() {
+                Application::GetInstance().SetAecMode(on ? kAecOnDeviceSide : kAecOff);
+            });
+        },
+        LV_EVENT_VALUE_CHANGED, this);
+#endif
+
+    // ---- Wi-Fi ----
+    SettingsSection("Wi-Fi  (a 1ª rede é tentada primeiro)");
+    wifi_list_ = lv_obj_create(tile_settings_);
+    lv_obj_remove_style_all(wifi_list_);
+    lv_obj_set_size(wifi_list_, width_ - 40, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(wifi_list_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(wifi_list_, 10, 0);
+    lv_obj_remove_flag(wifi_list_, LV_OBJ_FLAG_SCROLLABLE);
+    RebuildWifiList();
+
+    AddConfirmButton(tile_settings_, "Adicionar rede Wi-Fi", "Toque de novo p/ confirmar",
+                     "Abrindo Wi-Fi...", kColorCard,
+                     [this]() { host_->WatchEnterWifiConfig(); });
+
+    // ---- Sistema ----
+    SettingsSection("Sistema");
+    b = MakeButton(tile_settings_, "Atualizar pelo Wi-Fi", width_ - 40, 72, nullptr);
+    lv_obj_add_event_cb(
+        b, [](lv_event_t* e) { static_cast<WatchUi*>(lv_event_get_user_data(e))->OpenOta(); },
+        LV_EVENT_CLICKED, this);
+
+    b = MakeButton(tile_settings_, "Sobre o relógio", width_ - 40, 72, nullptr);
+    lv_obj_add_event_cb(
+        b,
+        [](lv_event_t* e) {
+            auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+            self->OpenApp(self->app_system_);
+        },
+        LV_EVENT_CLICKED, this);
+
+    AddConfirmButton(tile_settings_, "Reiniciar", "Toque de novo p/ reiniciar", "Reiniciando...",
+                     kColorCard, []() { esp_restart(); });
+
+    AddConfirmButton(tile_settings_, "Desligar relógio", "Toque de novo p/ desligar",
+                     "Desligando...", 0x3B0D0D, [this]() { host_->WatchPowerOff(); });
+
+    UpdateSettingsLabels();
+}
+
+lv_obj_t* WatchUi::SettingsSection(const char* title) {
+    lv_obj_t* l = MakeLabel(tile_settings_, FONT_SMALL, kColorMuted, title);
+    lv_obj_set_width(l, width_ - 60);
+    lv_obj_set_style_pad_top(l, 10, 0);
+    return l;
+}
+
+lv_obj_t* WatchUi::AddConfirmButton(lv_obj_t* parent, const char* text, const char* confirm_text,
+                                    const char* busy_text, uint32_t bg,
+                                    std::function<void()> action) {
+    auto* cb = new ConfirmButton{nullptr, text, confirm_text, busy_text, std::move(action)};
+    lv_obj_t* btn = MakeButton(parent, text, width_ - 40, 72, &cb->label, bg);
+    confirm_buttons_.push_back(cb);
+    lv_obj_add_event_cb(
+        btn,
+        [](lv_event_t* e) {
+            auto cb = static_cast<ConfirmButton*>(lv_event_get_user_data(e));
+            int64_t now = esp_timer_get_time();
+            if (now < cb->until_us) {
+                cb->until_us = 0;
+                SetText(cb->label, cb->busy_text);
+                lv_refr_now(nullptr);
+                cb->action();
+            } else {
+                cb->until_us = now + kConfirmUs;
+                SetText(cb->label, cb->confirm_text);
+            }
+        },
+        LV_EVENT_CLICKED, cb);
+    return btn;
+}
+
+// Redes salvas: tocar numa rede a coloca em 1º lugar; "Esquecer" (com confirmação) apaga.
+void WatchUi::RebuildWifiList() {
+    lv_obj_clean(wifi_list_);
+    auto& ssids = SsidManager::GetInstance();
+    const auto& list = ssids.GetSsidList();
+    if (list.empty()) {
+        MakeLabel(wifi_list_, FONT_SMALL, kColorMuted, "Nenhuma rede salva");
+        return;
+    }
+    for (size_t i = 0; i < list.size(); i++) {
+        lv_obj_t* r = lv_obj_create(wifi_list_);
+        lv_obj_remove_style_all(r);
+        lv_obj_set_size(r, width_ - 40, 72);
+        lv_obj_set_style_bg_color(r, lv_color_hex(kColorCard), 0);
+        lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(r, 22, 0);
+        lv_obj_set_style_pad_hor(r, 20, 0);
+        lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_user_data(r, (void*)(uintptr_t)i);
+
+        lv_obj_t* name = MakeLabel(r, FONT_SMALL, i == 0 ? kColorListen : 0xFFFFFF,
+                                   list[i].ssid.c_str());
+        lv_obj_set_width(name, width_ - 40 - 40 - 130);
+        lv_label_set_long_mode(name, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_align(name, LV_ALIGN_LEFT_MID, 0, 0);
+        Passive(name);
+
+        if (i > 0) {
+            lv_obj_add_event_cb(
+                r,
+                [](lv_event_t* e) {
+                    auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+                    auto obj = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+                    int index = (int)(uintptr_t)lv_obj_get_user_data(obj);
+                    SsidManager::GetInstance().SetDefaultSsid(index);
+                    self->ShowToast("Rede movida para o 1º lugar", 2000);
+                    // Recria a lista depois deste evento (não apagar o objeto dentro do clique).
+                    lv_async_call([](void* p) { static_cast<WatchUi*>(p)->RebuildWifiList(); },
+                                  self);
+                },
+                LV_EVENT_CLICKED, this);
+        }
+
+        lv_obj_t* forget_label = nullptr;
+        lv_obj_t* forget = MakeButton(r, "Esquecer", 120, 52, &forget_label, 0x3B0D0D);
+        lv_obj_align(forget, LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_set_user_data(forget, (void*)(uintptr_t)i);
+        lv_obj_add_event_cb(
+            forget,
+            [](lv_event_t* e) {
+                auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+                auto btn = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+                lv_obj_t* label = lv_obj_get_child(btn, 0);
+                if (strcmp(lv_label_get_text(label), "Certeza?") != 0) {
+                    lv_label_set_text(label, "Certeza?");
+                    return;
+                }
+                int index = (int)(uintptr_t)lv_obj_get_user_data(btn);
+                SsidManager::GetInstance().RemoveSsid(index);
+                self->ShowToast("Rede esquecida", 2000);
+                lv_async_call([](void* p) { static_cast<WatchUi*>(p)->RebuildWifiList(); }, self);
+            },
+            LV_EVENT_CLICKED, this);
+    }
+}
+
+void WatchUi::BuildDots() {
+    dots_ = lv_obj_create(screen_);
+    lv_obj_remove_style_all(dots_);
+    lv_obj_set_size(dots_, kPageCount * 20, 12);
+    lv_obj_align(dots_, LV_ALIGN_BOTTOM_MID, 0, -12);
+    lv_obj_set_flex_flow(dots_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(dots_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(dots_, 10, 0);
+    Passive(dots_);
+    for (int i = 0; i < kPageCount; i++) {
+        dot_[i] = lv_obj_create(dots_);
+        lv_obj_remove_style_all(dot_[i]);
+        lv_obj_set_size(dot_[i], 8, 8);
+        lv_obj_set_style_radius(dot_[i], LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(dot_[i], LV_OPA_COVER, 0);
+        Passive(dot_[i]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Atualização periódica (task do LVGL, trava já pega)
+
+void WatchUi::Tick() {
+    UpdateClock(false);
+    UpdateMilla();
+
+    if (open_app_ == app_timer_ || timer_state_ != TimerState::kIdle) {
+        UpdateTimerPage();
+    }
+    if (open_app_ == app_stopwatch_) {
+        UpdateStopwatchPage();
+    }
+    if (open_app_ == app_system_) {
+        if (sys_ticks_-- <= 0) {
+            sys_ticks_ = 8;  // 2 s
+            UpdateSystemPage();
+        }
+    }
+    if (jump_to_timer_.exchange(false) && !ota_open_) {
+        OpenApp(app_timer_);
+    }
+
+    int64_t now = esp_timer_get_time();
+    for (ConfirmButton* cb : confirm_buttons_) {
+        if (cb->until_us != 0 && now > cb->until_us) {
+            cb->until_us = 0;
+            SetText(cb->label, cb->text);
+        }
+    }
+
+    if (ota_open_ && ota_label_) {
+        int p = ota_percent_.exchange(-1);
+        if (p >= 0) {
+            SetTextFmt(ota_label_, "%s\n\nRecebendo... %d%%", ota_header_.c_str(), p);
+            lv_bar_set_value(ota_progress_, p, LV_ANIM_OFF);
+        }
+    }
+}
+
+void WatchUi::UpdateClock(bool force) {
+    struct tm now;
+    bool valid = TimeValid(now);
+    int minute_key = valid ? now.tm_yday * 1440 + now.tm_hour * 60 + now.tm_min : -1;
+
+    // Timer em andamento aparece no relógio.
+    TimerState ts = timer_state_;
+    if (ts == TimerState::kRunning || ts == TimerState::kPaused) {
+        char buf[16];
+        FormatMmSs(buf, sizeof(buf), TimerLeftLocked());
+        SetTextFmt(clock_timer_label_, "Timer  %s%s", buf,
+                              ts == TimerState::kPaused ? " (pausado)" : "");
+    } else if (ts == TimerState::kRinging) {
+        SetText(clock_timer_label_, "Tempo esgotado!");
+    } else {
+        SetText(clock_timer_label_, "");
+    }
+
+    if (!force && minute_key == last_clock_min_) {
+        return;
+    }
+    last_clock_min_ = minute_key;
+
+    int level = 0;
+    bool charging = false;
+    if (host_->WatchBattery(level, charging)) {
+        SetTextFmt(clock_battery_label_, "%d%%%s", level, charging ? " +" : "");
+        lv_obj_set_style_text_color(clock_battery_label_,
+                                    lv_color_hex(charging ? kColorListen
+                                                 : level <= 15 ? kColorDanger
+                                                               : kColorMuted),
+                                    0);
+        if (!charging && level <= 10 && !low_battery_warned_) {
+            low_battery_warned_ = true;
+            ShowToast("Bateria fraca, coloque para carregar", 6000);
+        } else if (charging || level > 15) {
+            low_battery_warned_ = false;
+        }
+    }
+
+    if (!valid) {
+        SetText(clock_label_, "--:--");
+        SetText(greeting_label_, "sincronizando...");
+        SetText(date_label_, "");
+        lv_arc_set_value(solar_arc_, 0);
+        return;
+    }
+    SetTextFmt(clock_label_, "%02d:%02d", now.tm_hour, now.tm_min);
+    const char* greeting = now.tm_hour >= 5 && now.tm_hour < 12    ? "Bom dia"
+                           : now.tm_hour >= 12 && now.tm_hour < 18 ? "Boa tarde"
+                                                                   : "Boa noite";
+    SetText(greeting_label_, greeting);
+    SetTextFmt(date_label_, "%s · %02d/%02d", kWeekdays[now.tm_wday], now.tm_mday,
+                          now.tm_mon + 1);
+    lv_arc_set_value(solar_arc_, now.tm_hour * 60 + now.tm_min);
+}
+
+void WatchUi::UpdateMilla() {
+    auto& app = Application::GetInstance();
+    DeviceState state = app.GetDeviceState();
+    if ((int)state == last_state_) {
+        if (++blink_ticks_ >= 20) {  // pisca a cada 5 s
+            blink_ticks_ = 0;
+            blinking_ = true;
+            UpdateFace();
+        } else if (blinking_) {
+            blinking_ = false;
+            UpdateFace();
+        }
+        return;
+    }
+    DeviceState old = (DeviceState)last_state_;
+    last_state_ = (int)state;
+
+    const char* status = "";
+    const char* hint = "";
+    switch (state) {
+        case kDeviceStateStarting:
+            status = "Iniciando...";
+            break;
+        case kDeviceStateIdle:
+            status = "Pronta";
+            hint = "Toque no rosto para falar";
+            break;
+        case kDeviceStateConnecting:
+            status = "Conectando...";
+            break;
+        case kDeviceStateListening:
+            status = "Ouvindo...";
+            break;
+        case kDeviceStateSpeaking:
+            status = "Milla";
+            break;
+        case kDeviceStateActivating:
+            status = "Ativando...";
+            break;
+        case kDeviceStateUpgrading:
+            status = "Atualizando...";
+            break;
+        default:
+            status = external_status_.empty() ? "Aviso" : external_status_.c_str();
+            break;
+    }
+    SetText(milla_status_, status);
+    SetText(milla_hint_, hint);
+    if (state == kDeviceStateIdle && old != kDeviceStateUnknown) {
+        emotion_ = "neutral";
+    }
+    UpdateFace();
+
+    // Só vai para a página da Milla quando ela é chamada para conversar (ou falta configurar o
+    // Wi-Fi). Ativação e verificação de versão ao ligar não tiram da tela principal.
+    bool talking = state == kDeviceStateConnecting || state == kDeviceStateListening ||
+                   state == kDeviceStateSpeaking || state == kDeviceStateWifiConfiguring;
+    if (talking && !ota_open_ && timer_state_ != TimerState::kRinging &&
+        (open_app_ != nullptr || lv_tileview_get_tile_active(tileview_) != tile_milla_)) {
+        CloseApp(false);
+        GoToTile(tile_milla_);
+    }
+}
+
+void WatchUi::UpdateFace() {
+    DeviceState state = Application::GetInstance().GetDeviceState();
+    uint32_t color = 0xF5F5F5;
+    if (state == kDeviceStateListening) {
+        color = kColorListen;
+    } else if (state == kDeviceStateSpeaking) {
+        color = kSolarOptions[solar_mode_].color;
+    } else if (state == kDeviceStateConnecting || state == kDeviceStateStarting ||
+               state == kDeviceStateActivating) {
+        color = kColorBusy;
+    }
+
+    enum Mouth { kFlat, kSmile, kBigSmile, kSad, kO };
+    int eye_lw = 70, eye_lh = 110, eye_rw = 70, eye_rh = 110;
+    Mouth mouth = kSmile;
+    const std::string& e = emotion_;
+    if (e == "happy" || e == "funny" || e == "delicious" || e == "kissy" || e == "silly") {
+        eye_lh = eye_rh = 80;
+        mouth = kBigSmile;
+    } else if (e == "laughing") {
+        eye_lh = eye_rh = 26;
+        mouth = kBigSmile;
+    } else if (e == "loving") {
+        eye_lw = eye_rw = 84;
+        eye_lh = eye_rh = 84;
+        mouth = kBigSmile;
+        color = 0xF472B6;
+    } else if (e == "winking") {
+        eye_rh = 18;
+        mouth = kBigSmile;
+    } else if (e == "sad" || e == "crying" || e == "embarrassed") {
+        eye_lh = eye_rh = 80;
+        mouth = kSad;
+        if (e == "crying") {
+            color = 0x93C5FD;
+        }
+    } else if (e == "angry") {
+        eye_lw = eye_rw = 84;
+        eye_lh = eye_rh = 50;
+        mouth = kFlat;
+        color = kColorDanger;
+    } else if (e == "surprised" || e == "shocked") {
+        eye_lw = eye_rw = 84;
+        eye_lh = eye_rh = 124;
+        mouth = kO;
+    } else if (e == "thinking" || e == "confused") {
+        eye_lh = 96;
+        eye_rh = 60;
+        mouth = kFlat;
+    } else if (e == "sleepy") {
+        eye_lh = eye_rh = 14;
+        mouth = kFlat;
+    }
+    if (blinking_ && eye_lh > 30) {
+        eye_lh = eye_rh = 12;
+    }
+
+    lv_color_t c = lv_color_hex(color);
+    lv_obj_set_size(eye_l_, eye_lw, eye_lh);
+    lv_obj_set_size(eye_r_, eye_rw, eye_rh);
+    lv_obj_set_style_bg_color(eye_l_, c, 0);
+    lv_obj_set_style_bg_color(eye_r_, c, 0);
+    lv_obj_set_style_arc_color(mouth_arc_, c, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(mouth_flat_, c, 0);
+    lv_obj_set_style_border_color(mouth_o_, c, 0);
+
+    lv_obj_add_flag(mouth_arc_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(mouth_flat_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(mouth_o_, LV_OBJ_FLAG_HIDDEN);
+    switch (mouth) {
+        case kFlat:
+            lv_obj_remove_flag(mouth_flat_, LV_OBJ_FLAG_HIDDEN);
+            break;
+        case kO:
+            lv_obj_remove_flag(mouth_o_, LV_OBJ_FLAG_HIDDEN);
+            break;
+        case kSmile:
+            lv_obj_align(mouth_arc_, LV_ALIGN_CENTER, 0, 20);
+            lv_arc_set_angles(mouth_arc_, 40, 140);
+            lv_obj_remove_flag(mouth_arc_, LV_OBJ_FLAG_HIDDEN);
+            break;
+        case kBigSmile:
+            lv_obj_align(mouth_arc_, LV_ALIGN_CENTER, 0, 20);
+            lv_arc_set_angles(mouth_arc_, 15, 165);
+            lv_obj_remove_flag(mouth_arc_, LV_OBJ_FLAG_HIDDEN);
+            break;
+        case kSad:
+            lv_obj_align(mouth_arc_, LV_ALIGN_CENTER, 0, 130);
+            lv_arc_set_angles(mouth_arc_, 220, 320);
+            lv_obj_remove_flag(mouth_arc_, LV_OBJ_FLAG_HIDDEN);
+            break;
+    }
+}
+
+void WatchUi::UpdateTimerPage() {
+    TimerState ts = timer_state_;
+    char buf[16];
+    FormatMmSs(buf, sizeof(buf), TimerLeftLocked());
+    SetText(timer_label_, buf);
+
+    if ((int)ts == shown_timer_state_ && ts != TimerState::kRunning) {
+        return;
+    }
+    bool state_changed = (int)ts != shown_timer_state_;
+    shown_timer_state_ = (int)ts;
+    if (!state_changed) {
+        return;  // rodando: o "Termina às" não muda
+    }
+
+    switch (ts) {
+        case TimerState::kIdle:
+            SetText(timer_info_, "Ajuste e toque em Iniciar");
+            SetText(timer_main_btn_label_, "Iniciar");
+            lv_obj_remove_flag(timer_adjust_row_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(timer_stop_btn_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_text_color(timer_label_, lv_color_white(), 0);
+            break;
+        case TimerState::kRunning: {
+            struct tm end;
+            localtime_r(&timer_end_wall_, &end);
+            if (end.tm_year >= 2024 - 1900) {
+                SetTextFmt(timer_info_, "Termina às %02d:%02d", end.tm_hour,
+                                      end.tm_min);
+            } else {
+                SetText(timer_info_, "");
+            }
+            SetText(timer_main_btn_label_, "Pausar");
+            lv_obj_add_flag(timer_adjust_row_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(timer_stop_btn_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_text_color(timer_label_, lv_color_white(), 0);
+            break;
+        }
+        case TimerState::kPaused:
+            SetText(timer_info_, "Pausado");
+            SetText(timer_main_btn_label_, "Continuar");
+            lv_obj_add_flag(timer_adjust_row_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(timer_stop_btn_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_text_color(timer_label_, lv_color_hex(kColorMuted), 0);
+            break;
+        case TimerState::kRinging:
+            SetText(timer_info_, "Tempo esgotado!");
+            SetText(timer_main_btn_label_, "Parar");
+            lv_obj_add_flag(timer_adjust_row_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(timer_stop_btn_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_text_color(timer_label_, lv_color_hex(kColorDanger), 0);
+            break;
+    }
+}
+
+void WatchUi::UpdateStopwatchPage() {
+    int64_t us = StopwatchUsLocked();
+    char buf[16];
+    FormatMmSs(buf, sizeof(buf), (int)(us / 1000000));
+    SetText(sw_label_, buf);
+    SetTextFmt(sw_tenths_, ",%d", (int)((us / 100000) % 10));
+    SetText(sw_main_btn_label_, sw_running_ ? "Pausar"
+                                          : us > 0    ? "Continuar"
+                                                      : "Iniciar");
+}
+
+void WatchUi::UpdateSystemPage() {
+    std::string text;
+    char line[96];
+
+    int level = 0;
+    bool charging = false;
+    if (host_->WatchBattery(level, charging)) {
+        snprintf(line, sizeof(line), "Bateria: %d%%%s\n", level, charging ? " (carregando)" : "");
+        text += line;
+    }
+
+    wifi_ap_record_t ap = {};
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        snprintf(line, sizeof(line), "Wi-Fi: %s\nSinal: %d dBm\n", (const char*)ap.ssid, ap.rssi);
+        text += line;
+        esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        esp_netif_ip_info_t ip = {};
+        if (netif && esp_netif_get_ip_info(netif, &ip) == ESP_OK) {
+            snprintf(line, sizeof(line), "IP: " IPSTR "\n", IP2STR(&ip.ip));
+            text += line;
+        }
+    } else {
+        text += "Wi-Fi: desconectado\n";
+    }
+
+    uint32_t up_min = (uint32_t)(esp_timer_get_time() / 60000000LL);
+    snprintf(line, sizeof(line), "Ligado há: %luh %02lum\n", (unsigned long)(up_min / 60),
+             (unsigned long)(up_min % 60));
+    text += line;
+    snprintf(line, sizeof(line), "RAM livre: %u KB\n",
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+    text += line;
+    snprintf(line, sizeof(line), "PSRAM livre: %u KB\n",
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+    text += line;
+    snprintf(line, sizeof(line), "Firmware: %s", esp_app_get_description()->version);
+    text += line;
+
+    SetText(sys_label_, text.c_str());
+}
+
+void WatchUi::UpdateDots() {
+    lv_obj_t* active = lv_tileview_get_tile_active(tileview_);
+    lv_obj_t* order[kPageCount] = {tile_apps_, tile_clock_, tile_milla_};
+    for (int i = 0; i < kPageCount; i++) {
+        bool on = order[i] == active;
+        lv_obj_set_style_bg_color(dot_[i], lv_color_hex(on ? 0xFFFFFF : 0x444444), 0);
+    }
+    if (open_app_ == nullptr) {
+        lv_obj_remove_flag(dots_, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(dots_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void WatchUi::UpdateSettingsLabels() {
+    SetText(solar_btn_label_, kSolarOptions[solar_mode_].name);
+    lv_obj_set_style_text_color(solar_btn_label_, SolarColor(), 0);
+    if (screen_off_s_ == 0) {
+        SetText(screen_off_btn_label_, "Nunca");
+    } else if (screen_off_s_ % 60 == 0) {
+        SetTextFmt(screen_off_btn_label_, "%d min", screen_off_s_ / 60);
+    } else {
+        SetTextFmt(screen_off_btn_label_, "%d s", screen_off_s_);
+    }
+}
+
+// Tela cheia de um app: fundo preto, área de conteúdo e a barrinha de baixo. Arrastar o dedo para
+// cima (em qualquer ponto, ou pela barrinha quando o conteúdo rola) fecha e volta para a grade.
+lv_obj_t* WatchUi::CreateAppScreen(lv_obj_t** content_out) {
+    lv_obj_t* app = lv_obj_create(screen_);
+    lv_obj_remove_style_all(app);
+    lv_obj_set_size(app, width_, height_);
+    lv_obj_set_style_bg_color(app, lv_color_hex(kColorBg), 0);
+    lv_obj_set_style_bg_opa(app, LV_OPA_COVER, 0);
+    lv_obj_add_flag(app, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(app, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(app, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(
+        app,
+        [](lv_event_t* e) {
+            auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+            lv_indev_t* indev = lv_indev_active();
+            if (indev != nullptr && lv_indev_get_gesture_dir(indev) == LV_DIR_TOP) {
+                lv_indev_wait_release(indev);
+                self->CloseApp(true);
+            }
+        },
+        LV_EVENT_GESTURE, this);
+
+    lv_obj_t* content = lv_obj_create(app);
+    lv_obj_remove_style_all(content);
+    lv_obj_set_size(content, width_, height_);
+    lv_obj_remove_flag(content, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(content, LV_SCROLLBAR_MODE_OFF);
+
+    lv_obj_t* bar = lv_obj_create(app);
+    lv_obj_remove_style_all(bar);
+    lv_obj_set_size(bar, width_, 64);
+    lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_add_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+    // A barra não passa o arrasto para quem rola (senão o conteúdo rola e ela perde o toque).
+    lv_obj_remove_flag(bar, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_CHAIN_HOR |
+                                            LV_OBJ_FLAG_SCROLL_CHAIN_VER | LV_OBJ_FLAG_GESTURE_BUBBLE));
+    lv_obj_t* pill = lv_obj_create(bar);
+    lv_obj_remove_style_all(pill);
+    lv_obj_set_size(pill, 140, 8);
+    lv_obj_align(pill, LV_ALIGN_BOTTOM_MID, 0, -16);
+    lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(pill, lv_color_hex(0x9A9A9A), 0);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+    Passive(pill);
+    lv_obj_add_event_cb(
+        bar,
+        [](lv_event_t* e) {
+            auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+            lv_event_code_t code = lv_event_get_code(e);
+            if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+                self->home_press_y_ = -1;
+                return;
+            }
+            lv_indev_t* indev = lv_indev_active();
+            if (indev == nullptr) {
+                return;
+            }
+            lv_point_t p;
+            lv_indev_get_point(indev, &p);
+            if (code == LV_EVENT_PRESSED) {
+                self->home_press_y_ = p.y;
+            } else if (code == LV_EVENT_PRESSING && self->home_press_y_ >= 0 &&
+                       self->home_press_y_ - p.y > 40) {
+                self->home_press_y_ = -1;
+                lv_indev_wait_release(indev);
+                self->CloseApp(true);
+            }
+        },
+        LV_EVENT_ALL, this);
+
+    *content_out = content;
+    return app;
+}
+
+void WatchUi::OpenApp(lv_obj_t* app) {
+    if (app == nullptr || open_app_ == app) {
+        return;
+    }
+    if (open_app_ != nullptr) {
+        lv_anim_delete(open_app_, nullptr);
+        lv_obj_add_flag(open_app_, LV_OBJ_FLAG_HIDDEN);
+    }
+    open_app_ = app;
+    lv_anim_delete(app, nullptr);
+    lv_obj_remove_flag(app, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(app);
+    sys_ticks_ = 0;
+    if (app == app_timer_) {
+        UpdateTimerPage();
+    } else if (app == app_stopwatch_) {
+        UpdateStopwatchPage();
+    }
+    UpdateDots();
+
+    // Entra subindo um pouco, como num celular.
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, app);
+    lv_anim_set_values(&a, height_ / 5, 0);
+    lv_anim_set_duration(&a, 180);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&a, [](void* obj, int32_t v) { lv_obj_set_y((lv_obj_t*)obj, v); });
+    lv_anim_start(&a);
+}
+
+void WatchUi::CloseApp(bool animate) {
+    lv_obj_t* app = open_app_;
+    if (app == nullptr) {
+        return;
+    }
+    open_app_ = nullptr;
+    lv_tileview_set_tile(tileview_, tile_apps_, LV_ANIM_OFF);
+    UpdateDots();
+    lv_anim_delete(app, nullptr);
+    if (!animate) {
+        lv_obj_add_flag(app, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_y(app, 0);
+        return;
+    }
+    // Sai subindo, revelando a grade.
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, app);
+    lv_anim_set_values(&a, lv_obj_get_y(app), -height_);
+    lv_anim_set_duration(&a, 200);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_in);
+    lv_anim_set_exec_cb(&a, [](void* obj, int32_t v) { lv_obj_set_y((lv_obj_t*)obj, v); });
+    lv_anim_set_completed_cb(&a, [](lv_anim_t* anim) {
+        lv_obj_t* obj = (lv_obj_t*)anim->var;
+        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_y(obj, 0);
+    });
+    lv_anim_start(&a);
+}
+
+void WatchUi::GoToTile(lv_obj_t* tile) {
+    lv_tileview_set_tile(tileview_, tile, LV_ANIM_ON);
+    UpdateDots();
+}
+
+void WatchUi::OnScreenOn() {
+    last_clock_min_ = -2;
+    UpdateClock(true);
+    UpdateTimerPage();
+    UpdateStopwatchPage();
+    sys_ticks_ = 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Repasse da tela padrão
+
+void WatchUi::SetStatus(const char* status) {
+    external_status_ = status ? status : "";
+    last_state_ = -1;  // reescreve o status na próxima volta
+}
+
+void WatchUi::SetEmotion(const char* emotion) {
+    emotion_ = emotion ? emotion : "neutral";
+    UpdateFace();
+}
+
+void WatchUi::SetChatMessage(const char* role, const char* content) {
+    if (content == nullptr || content[0] == '\0') {
+        if (role && strcmp(role, "system") == 0) {
+            SetText(milla_text_, "");
+        }
+        return;
+    }
+    if (role && strcmp(role, "user") == 0) {
+        lv_obj_set_style_text_color(milla_text_, lv_color_hex(kColorMuted), 0);
+        SetTextFmt(milla_text_, "Você: %s", content);
+    } else {
+        lv_obj_set_style_text_color(milla_text_, lv_color_hex(0xE5E5E5), 0);
+        SetText(milla_text_, content);
+    }
+}
+
+void WatchUi::ShowToast(const char* text, int duration_ms) {
+    if (toast_ == nullptr) {
+        toast_ = MakeLabel(lv_layer_top(), FONT_SMALL, 0xFFFFFF, "");
+        lv_obj_set_style_bg_color(toast_, lv_color_hex(0x262626), 0);
+        lv_obj_set_style_bg_opa(toast_, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(toast_, 20, 0);
+        lv_obj_set_style_pad_hor(toast_, 18, 0);
+        lv_obj_set_style_pad_ver(toast_, 10, 0);
+        lv_obj_set_style_text_align(toast_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(toast_, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_width(toast_, width_ - 60);
+        lv_obj_align(toast_, LV_ALIGN_TOP_MID, 0, 50);
+    }
+    SetText(toast_, text);
+    lv_obj_remove_flag(toast_, LV_OBJ_FLAG_HIDDEN);
+    if (toast_timer_ == nullptr) {
+        toast_timer_ = lv_timer_create(
+            [](lv_timer_t* t) {
+                auto self = static_cast<WatchUi*>(lv_timer_get_user_data(t));
+                lv_obj_add_flag(self->toast_, LV_OBJ_FLAG_HIDDEN);
+                lv_timer_pause(t);
+            },
+            duration_ms, this);
+    } else {
+        lv_timer_set_period(toast_timer_, duration_ms);
+        lv_timer_reset(toast_timer_);
+        lv_timer_resume(toast_timer_);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Timer e cronômetro
+
+int WatchUi::TimerLeftLocked() const {
+    switch (timer_state_.load()) {
+        case TimerState::kRunning: {
+            int64_t left = timer_end_us_ - esp_timer_get_time();
+            return left <= 0 ? 0 : (int)((left + 999999) / 1000000);
+        }
+        case TimerState::kPaused:
+            return timer_paused_left_s_;
+        case TimerState::kRinging:
+            return 0;
+        default:
+            return timer_set_s_;
+    }
+}
+
+int64_t WatchUi::StopwatchUsLocked() const {
+    return sw_accum_us_ + (sw_running_ ? esp_timer_get_time() - sw_start_us_ : 0);
+}
+
+bool WatchUi::TimerStart(int seconds) {
+    if (seconds <= 0 || seconds > kTimerMaxS) {
+        return false;
+    }
+    UiLock lock;
+    timer_set_s_ = seconds;
+    timer_end_us_ = esp_timer_get_time() + (int64_t)seconds * 1000000;
+    timer_end_wall_ = time(nullptr) + seconds;
+    ring_count_ = 0;
+    shown_timer_state_ = -1;  // reescreve o "Termina às"
+    timer_state_ = TimerState::kRunning;
+    esp_timer_stop(countdown_timer_);
+    esp_timer_start_periodic(countdown_timer_, 1000000);
+    UpdateTimerPage();
+    return true;
+}
+
+void WatchUi::TimerCancel() {
+    UiLock lock;
+    esp_timer_stop(countdown_timer_);
+    timer_state_ = TimerState::kIdle;
+    ring_count_ = 0;
+    UpdateTimerPage();
+}
+
+int WatchUi::TimerRemainingSeconds() {
+    UiLock lock;
+    TimerState ts = timer_state_;
+    if (ts == TimerState::kIdle) {
+        return -1;
+    }
+    return TimerLeftLocked();
+}
+
+void WatchUi::TimerMainButton() {
+    switch (timer_state_.load()) {
+        case TimerState::kIdle:
+            TimerStart(timer_set_s_);
+            break;
+        case TimerState::kRunning:
+            timer_paused_left_s_ = TimerLeftLocked();
+            timer_state_ = TimerState::kPaused;
+            esp_timer_stop(countdown_timer_);
+            break;
+        case TimerState::kPaused:
+            TimerStart(timer_paused_left_s_);
+            break;
+        case TimerState::kRinging:
+            TimerCancel();
+            break;
+    }
+    UpdateTimerPage();
+}
+
+void WatchUi::TimerAdjust(int delta_s) {
+    if (timer_state_ != TimerState::kIdle) {
+        return;
+    }
+    timer_set_s_ += delta_s;
+    if (timer_set_s_ < 60) {
+        timer_set_s_ = 60;
+    }
+    if (timer_set_s_ > kTimerMaxS) {
+        timer_set_s_ = kTimerMaxS;
+    }
+    UpdateTimerPage();
+}
+
+void WatchUi::OnCountdownTick() {
+    TimerState ts = timer_state_;
+    if (ts == TimerState::kRunning && esp_timer_get_time() >= timer_end_us_) {
+        timer_state_ = TimerState::kRinging;
+        ring_count_ = 0;
+        ESP_LOGI(TAG, "Timer finished");
+        jump_to_timer_ = true;
+        host_->WatchWakeScreen();
+        ts = TimerState::kRinging;
+    }
+    if (ts == TimerState::kRinging) {
+        if (ring_count_ % 2 == 0) {
+            Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+        }
+        if (++ring_count_ >= kRingSeconds) {
+            // Para de tocar, mas a tela continua mostrando "Tempo esgotado!" até tocar em Parar.
+            esp_timer_stop(countdown_timer_);
+        }
+    }
+}
+
+bool WatchUi::StopwatchControl(const std::string& action) {
+    UiLock lock;
+    int64_t now = esp_timer_get_time();
+    if (action == "start") {
+        if (!sw_running_) {
+            sw_start_us_ = now;
+            sw_running_ = true;
+        }
+    } else if (action == "pause") {
+        if (sw_running_) {
+            sw_accum_us_ += now - sw_start_us_;
+            sw_running_ = false;
+        }
+    } else if (action == "reset") {
+        sw_running_ = false;
+        sw_accum_us_ = 0;
+    } else {
+        return false;
+    }
+    UpdateStopwatchPage();
+    return true;
+}
+
+int WatchUi::StopwatchSeconds() {
+    UiLock lock;
+    return (int)(StopwatchUsLocked() / 1000000);
+}
+
+void WatchUi::StopwatchMainButton() {
+    StopwatchControl(sw_running_ ? "pause" : "start");
+}
+
+void WatchUi::StopwatchReset() {
+    StopwatchControl("reset");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Atualização pelo Wi-Fi
+
+void WatchUi::OpenOta() {
+    if (ota_panel_) {
+        return;
+    }
+    ota_panel_ = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(ota_panel_);
+    lv_obj_set_size(ota_panel_, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(ota_panel_, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(ota_panel_, LV_OPA_COVER, 0);
+    lv_obj_add_flag(ota_panel_, LV_OBJ_FLAG_CLICKABLE);  // não deixa o toque passar
+
+    lv_obj_t* title = MakeLabel(ota_panel_, FONT_SMALL, kColorMuted, "Atualizar pelo Wi-Fi");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 28);
+
+    ota_label_ = MakeLabel(ota_panel_, FONT_SMALL, 0xFFFFFF, "");
+    lv_obj_set_width(ota_label_, width_ - 50);
+    lv_obj_set_style_text_align(ota_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(ota_label_, LV_ALIGN_TOP_MID, 0, 80);
+
+    ota_progress_ = lv_bar_create(ota_panel_);
+    lv_obj_set_size(ota_progress_, width_ - 100, 12);
+    lv_bar_set_range(ota_progress_, 0, 100);
+    lv_obj_set_style_bg_color(ota_progress_, lv_color_hex(kColorTrack), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(ota_progress_, lv_color_hex(kColorListen), LV_PART_INDICATOR);
+    lv_obj_align(ota_progress_, LV_ALIGN_BOTTOM_MID, 0, -130);
+    lv_obj_add_flag(ota_progress_, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t* close = MakeButton(ota_panel_, "Fechar", 200, 66, nullptr);
+    lv_obj_align(close, LV_ALIGN_BOTTOM_MID, 0, -40);
+    lv_obj_add_event_cb(
+        close, [](lv_event_t* e) { static_cast<WatchUi*>(lv_event_get_user_data(e))->CloseOta(); },
+        LV_EVENT_CLICKED, this);
+
+    ota_open_ = true;
+    ota_percent_ = -1;
+
+    std::string ip;
+    int code = 0;
+    if (!host_->WatchStartOta(ip, code)) {
+        wifi_ap_record_t ap = {};
+        if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+            SetText(ota_label_, "Sem Wi-Fi.\n\nConecte o relógio à rede para atualizar.");
+        } else {
+            SetText(ota_label_, "Não foi possível iniciar o servidor de atualização.");
+        }
+        return;
+    }
+    char buf[160];
+    snprintf(buf, sizeof(buf), "No PC, na pasta relogio:\natualizar_wifi.ps1\n\nIP  %s\nCódigo  %04d",
+             ip.c_str(), code);
+    ota_header_ = buf;
+    SetTextFmt(ota_label_, "%s\n\nAguardando o PC...", ota_header_.c_str());
+}
+
+void WatchUi::CloseOta() {
+    host_->WatchStopOta();
+    if (ota_panel_) {
+        lv_obj_delete(ota_panel_);
+    }
+    ota_panel_ = nullptr;
+    ota_label_ = nullptr;
+    ota_progress_ = nullptr;
+    ota_open_ = false;
+}
+
+void WatchUi::OtaProgress(int percent) {
+    ota_percent_ = percent;
+    if (percent == 0) {
+        UiLock lock;
+        if (ota_progress_) {
+            lv_obj_remove_flag(ota_progress_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+void WatchUi::OtaFinished(bool ok, const char* message) {
+    UiLock lock;
+    if (!ota_label_) {
+        return;
+    }
+    ota_percent_ = -1;
+    if (ok) {
+        SetText(ota_label_, "Concluído! Reiniciando...");
+        lv_bar_set_value(ota_progress_, 100, LV_ANIM_OFF);
+    } else {
+        SetTextFmt(ota_label_, "%s\n\n%s. Tente de novo.", ota_header_.c_str(), message);
+    }
+}

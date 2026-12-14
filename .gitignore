@@ -1,0 +1,8 @@
+# Base do fabricante (baixada pelo build.ps1) e saída da compilação
+xiaozhi-esp32/
+build.log
+
+# Token do xiaozhi.me: nunca subir
+pc/config.json
+pc/*.log
+__pycache__/
