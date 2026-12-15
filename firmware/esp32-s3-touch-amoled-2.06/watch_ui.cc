@@ -47,6 +47,9 @@ struct SolarOption {
     uint32_t color;
 };
 constexpr SolarOption kSolarOptions[] = {
+    {"Azul", 0x38BDF8},
+    {"Ice", 0x60A5FA},
+    {"Cobalt", 0x3B82F6},
     {"Verde", 0x4ADE80},
     {"Âmbar", 0xFBBF24},
     {"Coral", 0xFB7185},
@@ -218,12 +221,13 @@ WatchUi::WatchUi(WatchHost* host, int width, int height)
         this);
 
     UpdateClock(true);
+    UpdatePulseWave(true);
     UpdateFace();
     UpdateTimerPage();
     UpdateStopwatchPage();
     UpdateDots();
 
-    ESP_LOGI(TAG, "Watch UI created (Solar Minimal + Milla Full Face, screen_off=%lus)",
+    ESP_LOGI(TAG, "Watch UI created (Pulse Line + Milla Full Face, screen_off=%lus)",
              (unsigned long)screen_off_s_);
 }
 
@@ -241,9 +245,9 @@ void WatchUi::LoadSettings() {
     Settings settings("watch");
     screen_off_s_ = settings.GetInt("screen_off_s", 30);
     usb_awake_ = settings.GetBool("usb_awake", true);
-    solar_mode_ = settings.GetInt("solar_mode", 1);
+    solar_mode_ = settings.GetInt("theme_color", 0);
     if (solar_mode_ < 0 || solar_mode_ >= kSolarCount) {
-        solar_mode_ = 1;
+        solar_mode_ = 0;
     }
     if (screen_off_s_ < 0) {
         screen_off_s_ = 30;
@@ -254,7 +258,7 @@ void WatchUi::SaveSettings() {
     Settings settings("watch", true);
     settings.SetInt("screen_off_s", screen_off_s_);
     settings.SetBool("usb_awake", usb_awake_);
-    settings.SetInt("solar_mode", solar_mode_);
+    settings.SetInt("theme_color", solar_mode_);
 }
 
 lv_color_t WatchUi::SolarColor() const {
@@ -333,34 +337,46 @@ void WatchUi::BuildApps() {
 }
 
 void WatchUi::BuildClock() {
-    solar_arc_ = lv_arc_create(tile_clock_);
-    lv_obj_set_size(solar_arc_, 370, 370);
-    lv_obj_align(solar_arc_, LV_ALIGN_CENTER, 0, -6);
-    lv_arc_set_bg_angles(solar_arc_, 135, 45);
-    lv_arc_set_range(solar_arc_, 0, 24 * 60);
-    lv_arc_set_value(solar_arc_, 0);
-    lv_obj_remove_style(solar_arc_, nullptr, LV_PART_KNOB);
-    Passive(solar_arc_);
-    lv_obj_set_style_arc_width(solar_arc_, 8, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(solar_arc_, lv_color_hex(kColorTrack), LV_PART_MAIN);
-    lv_obj_set_style_arc_width(solar_arc_, 8, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(solar_arc_, SolarColor(), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(solar_arc_, true, LV_PART_INDICATOR);
-
     clock_battery_label_ = MakeLabel(tile_clock_, FONT_SMALL, kColorMuted, "");
-    lv_obj_align(clock_battery_label_, LV_ALIGN_TOP_MID, 0, 14);
-
-    greeting_label_ = MakeLabel(tile_clock_, FONT_SMALL, kColorMuted, "");
-    lv_obj_align(greeting_label_, LV_ALIGN_CENTER, 0, -100);
-
-    clock_label_ = MakeLabel(tile_clock_, FONT_CLOCK, 0xFFFFFF, "--:--");
-    lv_obj_align(clock_label_, LV_ALIGN_CENTER, 0, -12);
+    lv_obj_align(clock_battery_label_, LV_ALIGN_TOP_MID, 0, 24);
 
     date_label_ = MakeLabel(tile_clock_, FONT_TEXT, kSolarOptions[solar_mode_].color, "");
-    lv_obj_align(date_label_, LV_ALIGN_CENTER, 0, 78);
+    lv_obj_align(date_label_, LV_ALIGN_CENTER, 0, -118);
+
+    clock_label_ = MakeLabel(tile_clock_, FONT_CLOCK, 0xFFFFFF, "--:--");
+    lv_obj_align(clock_label_, LV_ALIGN_CENTER, 0, -32);
 
     clock_timer_label_ = MakeLabel(tile_clock_, FONT_SMALL, kColorMuted, "");
-    lv_obj_align(clock_timer_label_, LV_ALIGN_CENTER, 0, 128);
+    lv_obj_align(clock_timer_label_, LV_ALIGN_CENTER, 0, 44);
+
+    // Onda sonora Pulse Line: tocar nela acorda a Milla (e abre a página do rostinho).
+    pulse_box_ = lv_obj_create(tile_clock_);
+    lv_obj_remove_style_all(pulse_box_);
+    lv_obj_set_size(pulse_box_, 280, 108);
+    lv_obj_align(pulse_box_, LV_ALIGN_BOTTOM_MID, 0, -36);
+    lv_obj_add_flag(pulse_box_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(pulse_box_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(pulse_box_, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
+    lv_obj_add_event_cb(
+        pulse_box_,
+        [](lv_event_t* e) { Application::GetInstance().ToggleChatState(); },
+        LV_EVENT_CLICKED, this);
+
+    for (int i = 0; i < kPulseBarCount; i++) {
+        lv_obj_t* bar = lv_obj_create(pulse_box_);
+        lv_obj_remove_style_all(bar);
+        lv_obj_set_size(bar, 8, 8);
+        lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(bar, SolarColor(), 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_align(bar, LV_ALIGN_LEFT_MID, 16 + i * 24, -14);
+        Passive(bar);
+        pulse_bars_[i] = bar;
+    }
+
+    pulse_hint_label_ = MakeLabel(pulse_box_, FONT_SMALL, 0x64748B, "Milla · toque para falar");
+    lv_obj_align(pulse_hint_label_, LV_ALIGN_BOTTOM_MID, 0, -2);
+    Passive(pulse_hint_label_);
 }
 
 void WatchUi::BuildMilla() {
@@ -618,7 +634,7 @@ void WatchUi::BuildSettings() {
         },
         LV_EVENT_VALUE_CHANGED, this);
 
-    r = row("Cor Solar");
+    r = row("Cor do tema");
     b = MakeButton(r, "", 150, 54, &solar_btn_label_, 0x2A2A2A);
     lv_obj_align(b, LV_ALIGN_RIGHT_MID, 0, 0);
     lv_obj_add_event_cb(
@@ -627,8 +643,8 @@ void WatchUi::BuildSettings() {
             auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
             self->solar_mode_ = (self->solar_mode_ + 1) % kSolarCount;
             self->SaveSettings();
-            lv_obj_set_style_arc_color(self->solar_arc_, self->SolarColor(), LV_PART_INDICATOR);
             lv_obj_set_style_text_color(self->date_label_, self->SolarColor(), 0);
+            self->UpdatePulseWave(true);
             self->UpdateSettingsLabels();
             self->UpdateFace();
         },
@@ -825,6 +841,7 @@ void WatchUi::BuildDots() {
 
 void WatchUi::Tick() {
     UpdateClock(false);
+    UpdatePulseWave(false);
     UpdateMilla();
 
     if (open_app_ == app_timer_ || timer_state_ != TimerState::kIdle) {
@@ -865,17 +882,26 @@ void WatchUi::UpdateClock(bool force) {
     bool valid = TimeValid(now);
     int minute_key = valid ? now.tm_yday * 1440 + now.tm_hour * 60 + now.tm_min : -1;
 
-    // Timer em andamento aparece no relógio.
+    // Timer em andamento aparece abaixo da hora; quando ocioso, mostra a saudação.
     TimerState ts = timer_state_;
     if (ts == TimerState::kRunning || ts == TimerState::kPaused) {
         char buf[16];
         FormatMmSs(buf, sizeof(buf), TimerLeftLocked());
+        lv_obj_set_style_text_color(clock_timer_label_, SolarColor(), 0);
         SetTextFmt(clock_timer_label_, "Timer  %s%s", buf,
-                              ts == TimerState::kPaused ? " (pausado)" : "");
+                   ts == TimerState::kPaused ? " (pausado)" : "");
     } else if (ts == TimerState::kRinging) {
+        lv_obj_set_style_text_color(clock_timer_label_, lv_color_hex(kColorDanger), 0);
         SetText(clock_timer_label_, "Tempo esgotado!");
+    } else if (!valid) {
+        lv_obj_set_style_text_color(clock_timer_label_, lv_color_hex(0x64748B), 0);
+        SetText(clock_timer_label_, "sincronizando...");
     } else {
-        SetText(clock_timer_label_, "");
+        const char* greeting = now.tm_hour >= 5 && now.tm_hour < 12    ? "Bom dia"
+                               : now.tm_hour >= 12 && now.tm_hour < 18 ? "Boa tarde"
+                                                                       : "Boa noite";
+        lv_obj_set_style_text_color(clock_timer_label_, lv_color_hex(0x64748B), 0);
+        SetText(clock_timer_label_, greeting);
     }
 
     if (!force && minute_key == last_clock_min_) {
@@ -902,19 +928,61 @@ void WatchUi::UpdateClock(bool force) {
 
     if (!valid) {
         SetText(clock_label_, "--:--");
-        SetText(greeting_label_, "sincronizando...");
         SetText(date_label_, "");
-        lv_arc_set_value(solar_arc_, 0);
         return;
     }
     SetTextFmt(clock_label_, "%02d:%02d", now.tm_hour, now.tm_min);
-    const char* greeting = now.tm_hour >= 5 && now.tm_hour < 12    ? "Bom dia"
-                           : now.tm_hour >= 12 && now.tm_hour < 18 ? "Boa tarde"
-                                                                   : "Boa noite";
-    SetText(greeting_label_, greeting);
     SetTextFmt(date_label_, "%s · %02d/%02d", kWeekdays[now.tm_wday], now.tm_mday,
-                          now.tm_mon + 1);
-    lv_arc_set_value(solar_arc_, now.tm_hour * 60 + now.tm_min);
+               now.tm_mon + 1);
+}
+
+void WatchUi::UpdatePulseWave(bool force) {
+    DeviceState state = Application::GetInstance().GetDeviceState();
+    bool active = state == kDeviceStateListening || state == kDeviceStateSpeaking ||
+                  state == kDeviceStateConnecting;
+    if (!force && (int)state == last_pulse_state_ && !active) {
+        return;
+    }
+    if (!force && active &&
+        (open_app_ != nullptr || lv_tileview_get_tile_active(tileview_) != tile_clock_)) {
+        return;
+    }
+    last_pulse_state_ = (int)state;
+
+    static constexpr int kIdleHeights[kPulseBarCount] = {6, 10, 14, 20, 26, 32, 26, 20, 14, 10, 6};
+    static constexpr int kActiveHeights[4][kPulseBarCount] = {
+        {14, 26, 44, 30, 56, 66, 48, 32, 46, 24, 14},
+        {20, 38, 28, 52, 40, 58, 62, 44, 28, 36, 18},
+        {12, 22, 48, 36, 64, 46, 54, 38, 50, 22, 12},
+        {18, 34, 34, 48, 44, 68, 42, 50, 32, 30, 16},
+    };
+    static constexpr lv_opa_t kBarOpa[kPulseBarCount] = {
+        110, 135, 165, 195, 225, 255, 225, 195, 165, 135, 110,
+    };
+
+    lv_color_t c = state == kDeviceStateListening   ? lv_color_hex(kColorListen)
+                   : state == kDeviceStateConnecting ? lv_color_hex(kColorBusy)
+                                                     : SolarColor();
+    const int* heights = active ? kActiveHeights[pulse_phase_++ & 3] : kIdleHeights;
+    for (int i = 0; i < kPulseBarCount; i++) {
+        lv_obj_set_height(pulse_bars_[i], heights[i]);
+        lv_obj_set_style_bg_color(pulse_bars_[i], c, 0);
+        lv_obj_set_style_bg_opa(pulse_bars_[i], kBarOpa[i], 0);
+    }
+
+    if (state == kDeviceStateListening) {
+        lv_obj_set_style_text_color(pulse_hint_label_, lv_color_hex(kColorListen), 0);
+        SetText(pulse_hint_label_, "Milla · ouvindo...");
+    } else if (state == kDeviceStateSpeaking) {
+        lv_obj_set_style_text_color(pulse_hint_label_, SolarColor(), 0);
+        SetText(pulse_hint_label_, "Milla · falando");
+    } else if (state == kDeviceStateConnecting) {
+        lv_obj_set_style_text_color(pulse_hint_label_, lv_color_hex(kColorBusy), 0);
+        SetText(pulse_hint_label_, "Milla · conectando...");
+    } else {
+        lv_obj_set_style_text_color(pulse_hint_label_, lv_color_hex(0x64748B), 0);
+        SetText(pulse_hint_label_, "Milla · toque para falar");
+    }
 }
 
 void WatchUi::UpdateMilla() {
@@ -1352,6 +1420,7 @@ void WatchUi::GoToTile(lv_obj_t* tile) {
 void WatchUi::OnScreenOn() {
     last_clock_min_ = -2;
     UpdateClock(true);
+    UpdatePulseWave(true);
     UpdateTimerPage();
     UpdateStopwatchPage();
     sys_ticks_ = 0;

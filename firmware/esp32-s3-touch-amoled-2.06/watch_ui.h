@@ -88,7 +88,7 @@ private:
     // Configurações
     int screen_off_s_ = 30;
     bool usb_awake_ = true;
-    int solar_mode_ = 1;
+    int solar_mode_ = 0;
 
     // Objetos
     lv_obj_t* screen_ = nullptr;
@@ -114,13 +114,17 @@ private:
     std::vector<AppEntry> apps_;
     lv_obj_t* apps_grid_ = nullptr;
 
-    // Relógio
-    lv_obj_t* solar_arc_ = nullptr;
+    // Relógio (Pulse Line)
+    static constexpr int kPulseBarCount = 11;
     lv_obj_t* clock_label_ = nullptr;
-    lv_obj_t* greeting_label_ = nullptr;
     lv_obj_t* date_label_ = nullptr;
     lv_obj_t* clock_battery_label_ = nullptr;
     lv_obj_t* clock_timer_label_ = nullptr;
+    lv_obj_t* pulse_box_ = nullptr;
+    lv_obj_t* pulse_bars_[kPulseBarCount] = {};
+    lv_obj_t* pulse_hint_label_ = nullptr;
+    int pulse_phase_ = 0;
+    int last_pulse_state_ = -1;
     int last_clock_min_ = -2;
 
     // Milla
@@ -214,6 +218,7 @@ private:
 
     void Tick();  // lv_timer, 250 ms
     void UpdateClock(bool force);
+    void UpdatePulseWave(bool force);
     void UpdateMilla();
     void UpdateFace();
     void UpdateTimerPage();
