@@ -57,6 +57,17 @@ constexpr SolarOption kSolarOptions[] = {
 };
 constexpr int kSolarCount = sizeof(kSolarOptions) / sizeof(kSolarOptions[0]);
 
+// Tocar na Milla. No modo de configuração do Wi-Fi o xiaozhi transformaria o toque num teste de
+// gravação que prende o relógio; nesse modo só avisa.
+void TapMilla(lv_event_t* e) {
+    auto& app = Application::GetInstance();
+    if (app.GetDeviceState() == kDeviceStateWifiConfiguring) {
+        static_cast<WatchUi*>(lv_event_get_user_data(e))->ShowToast("Configurando o Wi-Fi", 2000);
+        return;
+    }
+    app.ToggleChatState();
+}
+
 constexpr int kScreenOffOptions[] = {15, 30, 60, 120, 0};
 constexpr int kScreenOffCount = sizeof(kScreenOffOptions) / sizeof(kScreenOffOptions[0]);
 
@@ -314,8 +325,15 @@ void WatchUi::BuildApps() {
         lv_obj_center(sym);
         Passive(sym);
 
+        // Nome sempre numa linha só: se não couber na célula (ex.: "Configurações"), aperta um
+        // pouco o espaço entre as letras; se ainda assim não couber, corta com "...".
         lv_obj_t* name = MakeLabel(cell, FONT_SMALL, 0xE5E5E5, app.name);
-        lv_obj_set_width(name, cell_w);
+        lv_point_t text_size;
+        lv_text_get_size(&text_size, app.name, FONT_SMALL, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if (text_size.x > cell_w - 4) {
+            lv_obj_set_style_text_letter_space(name, -1, 0);
+        }
+        lv_obj_set_size(name, cell_w, lv_font_get_line_height(FONT_SMALL));
         lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_long_mode(name, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -359,7 +377,7 @@ void WatchUi::BuildClock() {
     lv_obj_add_flag(pulse_box_, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
     lv_obj_add_event_cb(
         pulse_box_,
-        [](lv_event_t* e) { Application::GetInstance().ToggleChatState(); },
+        TapMilla,
         LV_EVENT_CLICKED, this);
 
     for (int i = 0; i < kPulseBarCount; i++) {
@@ -387,7 +405,7 @@ void WatchUi::BuildMilla() {
     lv_obj_add_flag(face_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(
         face_,
-        [](lv_event_t* e) { Application::GetInstance().ToggleChatState(); },
+        TapMilla,
         LV_EVENT_CLICKED, this);
 
     auto make_eye = [this](int x) {
@@ -580,14 +598,16 @@ void WatchUi::BuildSettings() {
     SettingsSection("Tela");
     lv_obj_t* r = row("Brilho");
     lv_obj_t* s = slider(r, 5, 100, host_->WatchGetBrightness());
-    lv_obj_add_event_cb(
-        s,
-        [](lv_event_t* e) {
-            auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
-            auto sl = static_cast<lv_obj_t*>(lv_event_get_target(e));
-            self->host_->WatchSetBrightness(lv_slider_get_value(sl));
-        },
-        LV_EVENT_VALUE_CHANGED, this);
+    // Arrastando: só muda o painel. Ao soltar: grava (uma escrita na flash por ajuste, não uma a
+    // cada passo do arrasto).
+    lv_event_cb_t brightness_cb = [](lv_event_t* e) {
+        auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+        auto sl = static_cast<lv_obj_t*>(lv_event_get_target(e));
+        bool released = lv_event_get_code(e) == LV_EVENT_RELEASED;
+        self->host_->WatchSetBrightness(lv_slider_get_value(sl), released);
+    };
+    lv_obj_add_event_cb(s, brightness_cb, LV_EVENT_VALUE_CHANGED, this);
+    lv_obj_add_event_cb(s, brightness_cb, LV_EVENT_RELEASED, this);
 
     r = row("Apagar tela");
     lv_obj_t* b = MakeButton(r, "", 150, 54, &screen_off_btn_label_, 0x2A2A2A);
@@ -659,9 +679,11 @@ void WatchUi::BuildSettings() {
         [](lv_event_t* e) {
             auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
             auto sl = static_cast<lv_obj_t*>(lv_event_get_target(e));
+            // O volume do xiaozhi grava na flash e fala com o codec a cada mudança: aplica só ao
+            // soltar o dedo.
             self->host_->WatchSetVolume(lv_slider_get_value(sl));
         },
-        LV_EVENT_VALUE_CHANGED, this);
+        LV_EVENT_RELEASED, this);
 
 #if CONFIG_USE_DEVICE_AEC
     r = row("Eco (AEC)");

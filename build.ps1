@@ -30,6 +30,13 @@ $placa = "$xiaozhi\main\boards\waveshare\esp32-s3-touch-amoled-2.06"
 robocopy "$raiz\firmware\esp32-s3-touch-amoled-2.06" $placa /MIR /NJH /NJS /NFL /NDL /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "Falha ao copiar firmware\ para o xiaozhi-esp32 (robocopy $LASTEXITCODE)." }
 
+# Sem a fala do modo de configuração do Wi-Fi: o som vira um arquivo vazio, e o xiaozhi não toca
+# som vazio (Application::Alert). As instruções do modo continuam aparecendo na tela.
+$somWifi = "$xiaozhi\main\assets\locales\pt-BR\wificonfig.ogg"
+if ((Test-Path $somWifi) -and (Get-Item $somWifi).Length -gt 0) {
+    [System.IO.File]::WriteAllBytes($somWifi, [byte[]]@())
+}
+
 Push-Location $xiaozhi
 try {
     python scripts/build.py waveshare/esp32-s3-touch-amoled-2.06 `

@@ -22,6 +22,8 @@ O código fica **fora do OneDrive** de propósito: a compilação cria dezenas d
 - `firmware/esp32-s3-touch-amoled-2.06/`: **todo o código da placa (edite aqui)**.
 - `build.ps1`: baixa o xiaozhi-esp32 v2.6.0 em `xiaozhi-esp32/` se ainda não existir, copia
   `firmware/` para dentro dele e compila. A pasta `xiaozhi-esp32/` não vai para o GitHub.
+  Antes de compilar ele também esvazia o som `wificonfig.ogg` (pt-BR), para o relógio não falar
+  ao entrar no modo de configuração do Wi-Fi.
 - `flash_em_partes.py`: grava pelo USB sem apagar a NVS.
 - `atualizar_wifi.ps1`: grava pelo Wi-Fi.
 - `pc/`: controle do PC pela Milla.

@@ -30,7 +30,8 @@ public:
     virtual void WatchEnterWifiConfig() = 0;          // modo de configuração de Wi-Fi
     virtual bool WatchBattery(int& level, bool& charging) = 0;
     virtual int WatchGetBrightness() = 0;
-    virtual void WatchSetBrightness(int percent) = 0;
+    // save = false enquanto o dedo arrasta (só muda o painel); true ao soltar (grava na flash).
+    virtual void WatchSetBrightness(int percent, bool save) = 0;
     virtual int WatchGetVolume() = 0;
     virtual void WatchSetVolume(int percent) = 0;
     virtual bool WatchStartOta(std::string& ip, int& code) = 0;  // false = sem Wi-Fi/erro

@@ -13,6 +13,7 @@
 #include "settings.h"
 #include "watch_ota.h"
 #include "watch_ui.h"
+#include "wifi_manager.h"
 
 #include <esp_log.h>
 #include <esp_lcd_panel_ops.h>
@@ -48,6 +49,8 @@ static constexpr int64_t kPanelPowerCutUs = 15LL * 1000 * 1000;
 static constexpr int64_t kTouchBlockUs = 400 * 1000;
 // Clique no power durante uma conversa: tempo máximo esperando a Milla parar antes de apagar.
 static constexpr int64_t kPowerOffWaitUs = 4LL * 1000 * 1000;
+// Conectado mas ainda preso na configuração do Wi-Fi por este tempo: destrava (CheckStuckSetup).
+static constexpr int64_t kSetupStuckUs = 3LL * 1000 * 1000;
 
 // ---------------------------------------------------------------------------------------------
 // AXP2101
@@ -347,6 +350,18 @@ public:
     // Reaplica o brilho atual direto no painel (depois de reinicializar).
     void Apply() { SetBrightnessImpl(brightness_); }
 
+    // Brilho na hora, sem a transição do xiaozhi (que roda na tarefa do esp_timer e disputa o
+    // LVGL a cada 5 ms). Para o controle deslizante, que já roda dentro do LVGL.
+    void SetNow(uint8_t brightness) {
+        if (brightness > 100) {
+            brightness = 100;
+        }
+        esp_timer_stop(transition_timer_);
+        brightness_ = brightness;
+        target_brightness_ = brightness;
+        SetBrightnessImpl(brightness);
+    }
+
 protected:
     esp_lcd_panel_io_handle_t panel_io_;
 
@@ -377,6 +392,8 @@ private:
     lv_indev_t* touch_indev_ = nullptr;
     esp_lcd_touch_handle_t touch_ = nullptr;
     std::atomic<int64_t> last_touch_irq_us_{0};
+    NetworkEventCallback app_network_cb_;
+    int64_t setup_stuck_since_ = 0;
     lv_point_t last_point_ = {0, 0};
     WatchOta* ota_ = nullptr;
 
@@ -463,6 +480,11 @@ private:
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
+                return;
+            }
+            // No modo de configuração do Wi-Fi o xiaozhi transformaria o clique num teste de
+            // gravação, que prende o relógio (ver CheckStuckSetup).
+            if (app.GetDeviceState() == kDeviceStateWifiConfiguring) {
                 return;
             }
             app.ToggleChatState();
@@ -861,6 +883,42 @@ private:
         }
     }
 
+    // Destrava a configuração do Wi-Fi. Se a pessoa toca na Milla durante a configuração, o
+    // xiaozhi liga um teste de gravação; se o Wi-Fi conecta nesse meio-tempo, ele ignora a conexão
+    // e fica preso para sempre em "configurando Wi-Fi" (Milla não responde, botão de ligar e tela
+    // apagada bloqueados). Se o relógio está conectado e fora do modo de configuração há 3 s mas
+    // continua nesses estados, encerra o teste (sem tocar a gravação) e repete o aviso de conexão.
+    void CheckStuckSetup(DeviceState state, int64_t now) {
+        auto& wifi = WifiManager::GetInstance();
+        bool stuck = (state == kDeviceStateWifiConfiguring || state == kDeviceStateAudioTesting) &&
+                     app_network_cb_ && !wifi.IsConfigMode() && wifi.IsConnected();
+        if (!stuck) {
+            setup_stuck_since_ = 0;
+            return;
+        }
+        if (setup_stuck_since_ == 0) {
+            setup_stuck_since_ = now;
+            return;
+        }
+        if (now - setup_stuck_since_ < kSetupStuckUs) {
+            return;
+        }
+        setup_stuck_since_ = 0;  // se não resolver, tenta de novo daqui a 3 s
+        ESP_LOGW(TAG, "Wi-Fi connected but still in setup state %d: resuming", (int)state);
+        auto cb = app_network_cb_;
+        Application::GetInstance().Schedule([cb]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateAudioTesting) {
+                app.GetAudioService().EnableAudioTesting(false);
+                app.GetAudioService().ResetDecoder();
+                app.SetDeviceState(kDeviceStateWifiConfiguring);
+            }
+            if (app.GetDeviceState() == kDeviceStateWifiConfiguring) {
+                cb(NetworkEvent::Connected, WifiManager::GetInstance().GetSsid());
+            }
+        });
+    }
+
     static void StandbyTaskEntry(void* arg) {
         static_cast<WaveshareEsp32s3TouchAMOLED2inch06*>(arg)->StandbyLoop();
     }
@@ -883,6 +941,7 @@ private:
             bool state_changed = state != last_state;
             last_state = state;
             MaybeSaveRtc(now);
+            CheckStuckSetup(state, now);
 
             if (screen_on_) {
                 if (touch_block_until_us_ != 0 && now > touch_block_until_us_) {
@@ -1034,6 +1093,12 @@ public:
         WifiBoard::SetPowerSaveLevel(level);
     }
 
+    // Guarda o aviso de rede do xiaozhi para poder repetir o "Wi-Fi conectado" (CheckStuckSetup).
+    virtual void SetNetworkEventCallback(NetworkEventCallback callback) override {
+        app_network_cb_ = callback;
+        WifiBoard::SetNetworkEventCallback(std::move(callback));
+    }
+
     // ---- WatchHost ----
     void WatchUiShown() override { backlight_->RestoreBrightness(); }
     void WatchWakeScreen() override { RequestWake(); }
@@ -1048,8 +1113,12 @@ public:
         return true;
     }
     int WatchGetBrightness() override { return backlight_->brightness(); }
-    void WatchSetBrightness(int percent) override {
-        backlight_->SetBrightness((uint8_t)percent, true);
+    void WatchSetBrightness(int percent, bool save) override {
+        backlight_->SetNow((uint8_t)percent);
+        if (save) {
+            Settings settings("display", true);
+            settings.SetInt("brightness", percent);
+        }
     }
     int WatchGetVolume() override { return GetAudioCodec()->output_volume(); }
     void WatchSetVolume(int percent) override { GetAudioCodec()->SetOutputVolume(percent); }
