@@ -46,6 +46,8 @@
 static constexpr int64_t kPanelPowerCutUs = 15LL * 1000 * 1000;
 // Bloqueia o toque logo depois de acender, para o toque que acordou não virar clique.
 static constexpr int64_t kTouchBlockUs = 400 * 1000;
+// Clique no power durante uma conversa: tempo máximo esperando a Milla parar antes de apagar.
+static constexpr int64_t kPowerOffWaitUs = 4LL * 1000 * 1000;
 
 // ---------------------------------------------------------------------------------------------
 // AXP2101
@@ -821,6 +823,44 @@ private:
         ESP_LOGI(TAG, "Display ON");
     }
 
+    // Durante a configuração do Wi-Fi, o teste de áudio e as atualizações a tela fica acesa.
+    bool PowerKeyBlocked(DeviceState state) {
+        switch (state) {
+            case kDeviceStateStarting:
+            case kDeviceStateWifiConfiguring:
+            case kDeviceStateAudioTesting:
+            case kDeviceStateUpgrading:
+                return true;
+            default:
+                break;
+        }
+        auto ui = Ui();
+        return (ota_ && ota_->IsRunning()) || (ui && ui->IsOtaScreenOpen());
+    }
+
+    static bool InConversation(DeviceState state) {
+        return state == kDeviceStateConnecting || state == kDeviceStateListening ||
+               state == kDeviceStateSpeaking || state == kDeviceStateNotifying;
+    }
+
+    // Um passo para levar a Milla de volta ao repouso (chamado uma vez por estado).
+    void EndConversationStep(DeviceState state) {
+        auto& app = Application::GetInstance();
+        switch (state) {
+            case kDeviceStateSpeaking:
+                app.AbortSpeaking(kAbortReasonNone);  // depois ela passa a ouvir
+                break;
+            case kDeviceStateListening:
+                app.ToggleChatState();  // fecha o canal de áudio -> repouso
+                break;
+            case kDeviceStateNotifying:
+                app.StopListening();  // para o aviso -> repouso
+                break;
+            default:  // conectando: espera virar "ouvindo"
+                break;
+        }
+    }
+
     static void StandbyTaskEntry(void* arg) {
         static_cast<WaveshareEsp32s3TouchAMOLED2inch06*>(arg)->StandbyLoop();
     }
@@ -828,6 +868,8 @@ private:
     void StandbyLoop() {
         int64_t last_activity = esp_timer_get_time();
         int64_t off_since = 0;
+        int64_t power_off_deadline = 0;  // != 0: o power pediu para apagar a tela
+        DeviceState power_action_state = kDeviceStateUnknown;
         DeviceState last_state = kDeviceStateUnknown;
         auto& app = Application::GetInstance();
 
@@ -851,10 +893,33 @@ private:
                         lvgl_port_unlock();
                     }
                 }
-                if (power_key && state == kDeviceStateIdle) {
-                    ScreenOff("power button");
-                    off_since = esp_timer_get_time();
-                    continue;
+                if (power_key) {
+                    ESP_LOGI(TAG, "Power button click (state %d)", (int)state);
+                    if (PowerKeyBlocked(state)) {
+                        ESP_LOGI(TAG, "Power button ignored (setup/update in progress)");
+                    } else {
+                        auto ui = Ui();
+                        if (ui && ui->IsAlarmRinging()) {
+                            ui->TimerCancel();
+                        }
+                        power_off_deadline = now + kPowerOffWaitUs;
+                        power_action_state = kDeviceStateUnknown;
+                    }
+                }
+                // Clique no power: apaga a tela. Se a Milla estiver numa conversa, encerra a
+                // conversa primeiro (com o áudio rodando não dá para entrar em light sleep) e apaga
+                // assim que ela voltar ao repouso, ou depois de kPowerOffWaitUs de qualquer jeito.
+                if (power_off_deadline != 0) {
+                    if (!InConversation(state) || now > power_off_deadline) {
+                        power_off_deadline = 0;
+                        ScreenOff("power button");
+                        off_since = esp_timer_get_time();
+                        continue;
+                    }
+                    if (state != power_action_state) {
+                        power_action_state = state;
+                        EndConversationStep(state);
+                    }
                 }
                 if (touch || wake || power_key || state_changed || KeepAwake(state)) {
                     last_activity = now;
@@ -873,6 +938,7 @@ private:
                     off_since = esp_timer_get_time();
                 }
             } else {
+                power_off_deadline = 0;
                 bool milla_woke = state_changed && state != kDeviceStateIdle;
                 if (touch || wake || power_key || milla_woke) {
                     ScreenOn();
