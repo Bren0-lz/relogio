@@ -28,6 +28,10 @@ public:
     virtual void WatchSettingsChanged() = 0;          // tempo de apagar / acesa no USB mudou
     virtual void WatchPowerOff() = 0;                 // desligar pelo AXP2101
     virtual void WatchEnterWifiConfig() = 0;          // modo de configuração de Wi-Fi
+    // Sai do modo de configuração do Wi-Fi e fica procurando as redes salvas (sem voltar sozinho
+    // para a configuração).
+    virtual void WatchCancelWifiConfig() = 0;
+    virtual bool WatchWifiConfigCancelled() = 0;      // configuração cancelada, procurando redes
     virtual bool WatchBattery(int& level, bool& charging) = 0;
     virtual int WatchGetBrightness() = 0;
     // save = false enquanto o dedo arrasta (só muda o painel); true ao soltar (grava na flash).
@@ -49,6 +53,7 @@ public:
     void SetEmotion(const char* emotion);
     void SetChatMessage(const char* role, const char* content);
     void ShowToast(const char* text, int duration_ms = 3000);
+    void OnMillaTap();  // toque no rosto da Milla ou na onda do relógio
 
     // Timer e cronômetro (ferramentas MCP e botões). Qualquer task.
     bool TimerStart(int seconds);
@@ -141,6 +146,7 @@ private:
     std::string emotion_ = "neutral";
     std::string external_status_;
     int last_state_ = -1;
+    int64_t cancel_wifi_until_us_ = 0;  // 1º toque no rosto pediu para cancelar o Wi-Fi
     int blink_ticks_ = 0;
     bool blinking_ = false;
 

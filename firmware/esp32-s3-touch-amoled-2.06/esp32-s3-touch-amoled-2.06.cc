@@ -14,6 +14,7 @@
 #include "watch_ota.h"
 #include "watch_ui.h"
 #include "wifi_manager.h"
+#include "ssid_manager.h"
 
 #include <esp_log.h>
 #include <esp_lcd_panel_ops.h>
@@ -393,6 +394,9 @@ private:
     esp_lcd_touch_handle_t touch_ = nullptr;
     std::atomic<int64_t> last_touch_irq_us_{0};
     NetworkEventCallback app_network_cb_;
+    // Configuração do Wi-Fi cancelada pelo rosto da Milla: fora do modo de configuração,
+    // procurando as redes salvas (WatchCancelWifiConfig).
+    std::atomic<bool> wifi_cfg_cancelled_{false};
     int64_t setup_stuck_since_ = 0;
     lv_point_t last_point_ = {0, 0};
     WatchOta* ota_ = nullptr;
@@ -735,8 +739,15 @@ private:
         }
     }
 
+    // Configuração do Wi-Fi cancelada e o relógio só procurando as redes salvas: para a tela e o
+    // botão de ligar, vale como repouso.
+    bool SearchingWifi(DeviceState state) {
+        return state == kDeviceStateWifiConfiguring && wifi_cfg_cancelled_ &&
+               !WifiManager::GetInstance().IsConfigMode();
+    }
+
     bool KeepAwake(DeviceState state) {
-        if (state != kDeviceStateIdle) {
+        if (state != kDeviceStateIdle && !SearchingWifi(state)) {
             return true;
         }
         auto ui = Ui();
@@ -847,6 +858,9 @@ private:
 
     // Durante a configuração do Wi-Fi, o teste de áudio e as atualizações a tela fica acesa.
     bool PowerKeyBlocked(DeviceState state) {
+        if (SearchingWifi(state)) {
+            return false;
+        }
         switch (state) {
             case kDeviceStateStarting:
             case kDeviceStateWifiConfiguring:
@@ -889,6 +903,9 @@ private:
     // apagada bloqueados). Se o relógio está conectado e fora do modo de configuração há 3 s mas
     // continua nesses estados, encerra o teste (sem tocar a gravação) e repete o aviso de conexão.
     void CheckStuckSetup(DeviceState state, int64_t now) {
+        if (state != kDeviceStateWifiConfiguring && state != kDeviceStateAudioTesting) {
+            wifi_cfg_cancelled_ = false;  // conectou (ou saiu da configuração de outro jeito)
+        }
         auto& wifi = WifiManager::GetInstance();
         bool stuck = (state == kDeviceStateWifiConfiguring || state == kDeviceStateAudioTesting) &&
                      app_network_cb_ && !wifi.IsConfigMode() && wifi.IsConnected();
@@ -1105,8 +1122,39 @@ public:
     void WatchSettingsChanged() override { RequestWake(); }
     void WatchPowerOff() override { pmic_->PowerOff(); }
     void WatchEnterWifiConfig() override {
-        Application::GetInstance().Schedule([this]() { EnterWifiConfigMode(); });
+        Application::GetInstance().Schedule([this]() {
+            // Configuração cancelada antes (ainda procurando redes): o xiaozhi não reabre o modo a
+            // partir desse estado, então reabre direto.
+            if (Application::GetInstance().GetDeviceState() == kDeviceStateWifiConfiguring &&
+                !WifiManager::GetInstance().IsConfigMode()) {
+                wifi_cfg_cancelled_ = false;
+                esp_timer_stop(connect_timer_);
+                WifiManager::GetInstance().StopStation();
+                StartWifiConfigMode();
+                return;
+            }
+            EnterWifiConfigMode();
+        });
     }
+    void WatchCancelWifiConfig() override {
+        wifi_cfg_cancelled_ = true;  // já, para a interface mostrar "procurando"
+        Application::GetInstance().Schedule([this]() {
+            auto& wifi = WifiManager::GetInstance();
+            if (Application::GetInstance().GetDeviceState() != kDeviceStateWifiConfiguring ||
+                !wifi.IsConfigMode() || SsidManager::GetInstance().GetSsidList().empty()) {
+                wifi_cfg_cancelled_ = false;
+                return;
+            }
+            ESP_LOGI(TAG, "Wi-Fi setup cancelled: searching saved networks");
+            // Fechar o ponto de acesso faz o WifiBoard tentar as redes salvas (TryWifiConnect), que
+            // liga um timer de 60 s para voltar ao modo de configuração. Sem esse timer a busca
+            // continua sozinha (com intervalos crescentes) até achar uma rede.
+            wifi.StopConfigAp();
+            esp_timer_stop(connect_timer_);
+            RequestWake();
+        });
+    }
+    bool WatchWifiConfigCancelled() override { return wifi_cfg_cancelled_; }
     bool WatchBattery(int& level, bool& charging) override {
         level = pmic_->GetBatteryLevel();
         charging = pmic_->IsCharging();

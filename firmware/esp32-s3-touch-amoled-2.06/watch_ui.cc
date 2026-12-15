@@ -57,16 +57,7 @@ constexpr SolarOption kSolarOptions[] = {
 };
 constexpr int kSolarCount = sizeof(kSolarOptions) / sizeof(kSolarOptions[0]);
 
-// Tocar na Milla. No modo de configuração do Wi-Fi o xiaozhi transformaria o toque num teste de
-// gravação que prende o relógio; nesse modo só avisa.
-void TapMilla(lv_event_t* e) {
-    auto& app = Application::GetInstance();
-    if (app.GetDeviceState() == kDeviceStateWifiConfiguring) {
-        static_cast<WatchUi*>(lv_event_get_user_data(e))->ShowToast("Configurando o Wi-Fi", 2000);
-        return;
-    }
-    app.ToggleChatState();
-}
+void TapMilla(lv_event_t* e) { static_cast<WatchUi*>(lv_event_get_user_data(e))->OnMillaTap(); }
 
 constexpr int kScreenOffOptions[] = {15, 30, 60, 120, 0};
 constexpr int kScreenOffCount = sizeof(kScreenOffOptions) / sizeof(kScreenOffOptions[0]);
@@ -1034,6 +1025,17 @@ void WatchUi::UpdateMilla() {
             status = "Pronta";
             hint = "Toque no rosto para falar";
             break;
+        case kDeviceStateWifiConfiguring:
+            if (host_->WatchWifiConfigCancelled()) {
+                status = "Sem Wi-Fi";
+                hint = "Procurando as redes salvas";
+            } else {
+                status = "Configurar Wi-Fi";
+                hint = SsidManager::GetInstance().GetSsidList().empty()
+                           ? ""
+                           : "Toque 2x no rosto para cancelar";
+            }
+            break;
         case kDeviceStateConnecting:
             status = "Conectando...";
             break;
@@ -1450,6 +1452,36 @@ void WatchUi::OnScreenOn() {
 
 // ---------------------------------------------------------------------------------------------
 // Repasse da tela padrão
+
+// Tocar na Milla. No modo de configuração do Wi-Fi o xiaozhi transformaria o toque num teste de
+// gravação que prende o relógio; nesse modo, dois toques cancelam a configuração (o relógio sai
+// do modo e fica procurando as redes salvas, com a tela podendo apagar).
+void WatchUi::OnMillaTap() {
+    auto& app = Application::GetInstance();
+    if (app.GetDeviceState() != kDeviceStateWifiConfiguring) {
+        app.ToggleChatState();
+        return;
+    }
+    if (host_->WatchWifiConfigCancelled()) {
+        ShowToast("Procurando as redes salvas", 2000);
+        return;
+    }
+    if (SsidManager::GetInstance().GetSsidList().empty()) {
+        ShowToast("Nenhuma rede salva ainda", 2000);
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    if (now >= cancel_wifi_until_us_) {
+        cancel_wifi_until_us_ = now + kConfirmUs;
+        ShowToast("Toque de novo para cancelar", 2000);
+        return;
+    }
+    cancel_wifi_until_us_ = 0;
+    host_->WatchCancelWifiConfig();
+    SetText(milla_text_, "");  // tira as instruções do ponto de acesso
+    last_state_ = -1;          // reescreve status e dica na próxima volta
+    ShowToast("Configuração do Wi-Fi cancelada", 2000);
+}
 
 void WatchUi::SetStatus(const char* status) {
     external_status_ = status ? status : "";
