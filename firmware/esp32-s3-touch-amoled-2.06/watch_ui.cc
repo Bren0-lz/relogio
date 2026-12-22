@@ -205,6 +205,7 @@ WatchUi::WatchUi(WatchHost* host, int width, int height)
     BuildSystem();
     BuildSettings();
     BuildDots();
+    BuildBatteryBar();
 
     // Começa sempre na tela principal (relógio).
     lv_tileview_set_tile(tileview_, tile_clock_, LV_ANIM_OFF);
@@ -222,6 +223,7 @@ WatchUi::WatchUi(WatchHost* host, int width, int height)
         [](lv_timer_t* t) { static_cast<WatchUi*>(lv_timer_get_user_data(t))->Tick(); }, 250,
         this);
 
+    UpdateBattery(true);
     UpdateClock(true);
     UpdatePulseWave(true);
     UpdateFace();
@@ -240,6 +242,9 @@ WatchUi::~WatchUi() {
     }
     if (ui_timer_) {
         lv_timer_delete(ui_timer_);
+    }
+    if (battery_pill_) {
+        lv_obj_delete(battery_pill_);
     }
 }
 
@@ -270,64 +275,156 @@ lv_color_t WatchUi::SolarColor() const {
 // Ícones da grade de apps. Apps novos entram aqui e abrem em tela cheia (OpenApp).
 void WatchUi::RegisterApps() {
     apps_ = {
-        {"Timer", LV_SYMBOL_BELL, 0xF59E0B, [this]() { OpenApp(app_timer_); }},
-        {"Cronômetro", LV_SYMBOL_PLAY, 0x10B981, [this]() { OpenApp(app_stopwatch_); }},
-        {"Sistema", LV_SYMBOL_LIST, 0x3B82F6, [this]() { OpenApp(app_system_); }},
-        {"Configurações", LV_SYMBOL_SETTINGS, 0x6B7280, [this]() { OpenApp(app_settings_); }},
-        {"Atualizar", LV_SYMBOL_DOWNLOAD, 0x0EA5E9, [this]() { OpenOta(); }},
+        {"Timer", nullptr, AppIcon::kTimer, [this]() { OpenApp(app_timer_); }},
+        {"Cronômetro", LV_SYMBOL_PLAY, AppIcon::kSymbol, [this]() { OpenApp(app_stopwatch_); }},
+        {"Sistema", LV_SYMBOL_BARS, AppIcon::kSymbol, [this]() { OpenApp(app_system_); }},
+        {"Configurações", LV_SYMBOL_SETTINGS, AppIcon::kSymbol, [this]() { OpenApp(app_settings_); }},
+        {"Atualizar", LV_SYMBOL_DOWNLOAD, AppIcon::kSymbol, [this]() { OpenOta(); }},
     };
 }
 
 void WatchUi::BuildApps() {
-    lv_obj_t* title = MakeLabel(tile_apps_, FONT_TEXT, 0xFFFFFF, "Apps");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 26);
+    app_theme_labels_.clear();
+    app_theme_bgs_.clear();
+    app_theme_arcs_.clear();
+    app_theme_borders_.clear();
 
-    // Grade de 3 colunas; rola na vertical quando houver mais apps do que cabem.
+    lv_obj_t* title = MakeLabel(tile_apps_, FONT_TEXT, 0xF8FAFC, "Apps");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 46);
+
+    lv_obj_t* accent_line = lv_obj_create(tile_apps_);
+    lv_obj_remove_style_all(accent_line);
+    lv_obj_set_size(accent_line, 34, 3);
+    lv_obj_set_style_radius(accent_line, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(accent_line, SolarColor(), 0);
+    lv_obj_set_style_bg_opa(accent_line, LV_OPA_COVER, 0);
+    lv_obj_align(accent_line, LV_ALIGN_TOP_MID, 0, 82);
+    Passive(accent_line);
+    app_theme_bgs_.push_back(accent_line);
+
+    // Grade de 2 colunas em cards escuros com borda hairline; rola na vertical com mais apps.
     apps_grid_ = lv_obj_create(tile_apps_);
     lv_obj_remove_style_all(apps_grid_);
-    lv_obj_set_size(apps_grid_, width_ - 20, height_ - 120);
-    lv_obj_align(apps_grid_, LV_ALIGN_TOP_MID, 0, 80);
+    lv_obj_set_size(apps_grid_, width_ - 32, height_ - 130);
+    lv_obj_align(apps_grid_, LV_ALIGN_TOP_MID, 0, 96);
     lv_obj_set_flex_flow(apps_grid_, LV_FLEX_FLOW_ROW_WRAP);
     lv_obj_set_flex_align(apps_grid_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_START);
-    lv_obj_set_style_pad_row(apps_grid_, 18, 0);
+    lv_obj_set_style_pad_column(apps_grid_, 12, 0);
+    lv_obj_set_style_pad_row(apps_grid_, 12, 0);
+    lv_obj_set_style_pad_bottom(apps_grid_, 20, 0);
     lv_obj_set_scroll_dir(apps_grid_, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(apps_grid_, LV_SCROLLBAR_MODE_OFF);
 
-    const int cell_w = (width_ - 20) / 3;
+    const int cell_w = (width_ - 32 - 12) / 2;
     for (size_t i = 0; i < apps_.size(); i++) {
         const AppEntry& app = apps_[i];
         lv_obj_t* cell = lv_obj_create(apps_grid_);
         lv_obj_remove_style_all(cell);
-        lv_obj_set_size(cell, cell_w, 136);
+        lv_obj_set_size(cell, cell_w, 104);
+        lv_obj_set_style_radius(cell, 24, 0);
+        lv_obj_set_style_bg_color(cell, lv_color_hex(0x070C14), 0);
+        lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(cell, 1, 0);
+        lv_obj_set_style_border_color(cell, lv_color_hex(0x1E293B), 0);
+        lv_obj_set_style_border_opa(cell, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(cell, lv_color_hex(0x0F1C2E), LV_STATE_PRESSED);
+        lv_obj_set_style_border_color(cell, SolarColor(), LV_STATE_PRESSED);
         lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_remove_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(cell, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+        app_theme_borders_.push_back(cell);
 
+        // Micro-ponto luminoso no canto superior direito do card.
+        lv_obj_t* dot = lv_obj_create(cell);
+        lv_obj_remove_style_all(dot);
+        lv_obj_set_size(dot, 5, 5);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(dot, SolarColor(), 0);
+        lv_obj_set_style_bg_opa(dot, 150, 0);
+        lv_obj_align(dot, LV_ALIGN_TOP_RIGHT, -14, 14);
+        Passive(dot);
+        app_theme_bgs_.push_back(dot);
+
+        // Emblema compacto do ícone (46x46).
         lv_obj_t* icon = lv_obj_create(cell);
         lv_obj_remove_style_all(icon);
-        lv_obj_set_size(icon, 92, 92);
-        lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 0);
-        lv_obj_set_style_radius(icon, 28, 0);
-        lv_obj_set_style_bg_color(icon, lv_color_hex(app.color), 0);
+        lv_obj_set_size(icon, 46, 46);
+        lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 14);
+        lv_obj_set_style_radius(icon, 15, 0);
+        lv_obj_set_style_bg_color(icon, lv_color_hex(0x0C1626), 0);
         lv_obj_set_style_bg_opa(icon, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(icon, 1, 0);
+        lv_obj_set_style_border_color(icon, lv_color_hex(0x1E293B), 0);
+        lv_obj_set_style_border_opa(icon, LV_OPA_COVER, 0);
         Passive(icon);
-        lv_obj_t* sym = MakeLabel(icon, &lv_font_montserrat_48, 0xFFFFFF, app.symbol);
-        lv_obj_center(sym);
-        Passive(sym);
+
+        if (app.icon == AppIcon::kTimer) {
+            // Ícone customizado de Timer: botão superior + mostrador de contagem regressiva.
+            lv_obj_t* crown = lv_obj_create(icon);
+            lv_obj_remove_style_all(crown);
+            lv_obj_set_size(crown, 10, 2);
+            lv_obj_set_style_radius(crown, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(crown, SolarColor(), 0);
+            lv_obj_set_style_bg_opa(crown, LV_OPA_COVER, 0);
+            lv_obj_align(crown, LV_ALIGN_TOP_MID, 0, 6);
+            Passive(crown);
+            app_theme_bgs_.push_back(crown);
+
+            lv_obj_t* dial = lv_arc_create(icon);
+            lv_obj_set_size(dial, 26, 26);
+            lv_obj_align(dial, LV_ALIGN_CENTER, 0, 3);
+            lv_arc_set_bg_angles(dial, 0, 360);
+            lv_arc_set_rotation(dial, 270);
+            lv_arc_set_range(dial, 0, 100);
+            lv_arc_set_value(dial, 72);
+            lv_obj_remove_style(dial, nullptr, LV_PART_KNOB);
+            lv_obj_set_style_arc_width(dial, 3, LV_PART_MAIN);
+            lv_obj_set_style_arc_color(dial, lv_color_hex(0x1E293B), LV_PART_MAIN);
+            lv_obj_set_style_arc_width(dial, 3, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_color(dial, SolarColor(), LV_PART_INDICATOR);
+            lv_obj_set_style_arc_rounded(dial, true, LV_PART_INDICATOR);
+            Passive(dial);
+            app_theme_arcs_.push_back(dial);
+
+            lv_obj_t* hand = lv_obj_create(icon);
+            lv_obj_remove_style_all(hand);
+            lv_obj_set_size(hand, 2, 7);
+            lv_obj_set_style_radius(hand, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(hand, lv_color_hex(0xF8FAFC), 0);
+            lv_obj_set_style_bg_opa(hand, LV_OPA_COVER, 0);
+            lv_obj_align(hand, LV_ALIGN_CENTER, 0, 0);
+            Passive(hand);
+
+            lv_obj_t* pivot = lv_obj_create(icon);
+            lv_obj_remove_style_all(pivot);
+            lv_obj_set_size(pivot, 4, 4);
+            lv_obj_set_style_radius(pivot, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(pivot, SolarColor(), 0);
+            lv_obj_set_style_bg_opa(pivot, LV_OPA_COVER, 0);
+            lv_obj_align(pivot, LV_ALIGN_CENTER, 0, 3);
+            Passive(pivot);
+            app_theme_bgs_.push_back(pivot);
+        } else {
+            lv_obj_t* sym = MakeLabel(icon, &lv_font_montserrat_28,
+                                      kSolarOptions[solar_mode_].color, app.symbol);
+            lv_obj_center(sym);
+            Passive(sym);
+            app_theme_labels_.push_back(sym);
+        }
 
         // Nome sempre numa linha só: se não couber na célula (ex.: "Configurações"), aperta um
         // pouco o espaço entre as letras; se ainda assim não couber, corta com "...".
-        lv_obj_t* name = MakeLabel(cell, FONT_SMALL, 0xE5E5E5, app.name);
+        lv_obj_t* name = MakeLabel(cell, FONT_SMALL, 0xE2E8F0, app.name);
         lv_point_t text_size;
         lv_text_get_size(&text_size, app.name, FONT_SMALL, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-        if (text_size.x > cell_w - 4) {
+        if (text_size.x > cell_w - 16) {
             lv_obj_set_style_text_letter_space(name, -1, 0);
         }
-        lv_obj_set_size(name, cell_w, lv_font_get_line_height(FONT_SMALL));
+        lv_obj_set_size(name, cell_w - 16, lv_font_get_line_height(FONT_SMALL));
         lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_long_mode(name, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, 0);
+        lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, -11);
         Passive(name);
 
         lv_obj_add_event_cb(
@@ -346,9 +443,6 @@ void WatchUi::BuildApps() {
 }
 
 void WatchUi::BuildClock() {
-    clock_battery_label_ = MakeLabel(tile_clock_, FONT_SMALL, kColorMuted, "");
-    lv_obj_align(clock_battery_label_, LV_ALIGN_TOP_MID, 0, 24);
-
     date_label_ = MakeLabel(tile_clock_, FONT_TEXT, kSolarOptions[solar_mode_].color, "");
     lv_obj_align(date_label_, LV_ALIGN_CENTER, 0, -118);
 
@@ -456,7 +550,7 @@ void WatchUi::BuildMilla() {
 
 void WatchUi::BuildTimer() {
     lv_obj_t* title = MakeLabel(tile_timer_, FONT_SMALL, kColorMuted, "Timer");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 28);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 48);
 
     timer_label_ = MakeLabel(tile_timer_, FONT_DIGITS, 0xFFFFFF, "05:00");
     lv_obj_align(timer_label_, LV_ALIGN_TOP_MID, 0, 100);
@@ -510,7 +604,7 @@ void WatchUi::BuildTimer() {
 
 void WatchUi::BuildStopwatch() {
     lv_obj_t* title = MakeLabel(tile_stopwatch_, FONT_SMALL, kColorMuted, "Cronômetro");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 28);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 48);
 
     sw_label_ = MakeLabel(tile_stopwatch_, FONT_DIGITS, 0xFFFFFF, "00:00");
     lv_obj_align(sw_label_, LV_ALIGN_CENTER, 0, -70);
@@ -538,19 +632,19 @@ void WatchUi::BuildStopwatch() {
 
 void WatchUi::BuildSystem() {
     lv_obj_t* title = MakeLabel(tile_system_, FONT_SMALL, kColorMuted, "Sistema");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 28);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 48);
 
     sys_label_ = MakeLabel(tile_system_, FONT_SMALL, 0xE5E5E5, "");
     lv_obj_set_width(sys_label_, width_ - 60);
     lv_obj_set_style_text_line_space(sys_label_, 10, 0);
-    lv_obj_align(sys_label_, LV_ALIGN_TOP_LEFT, 30, 80);
+    lv_obj_align(sys_label_, LV_ALIGN_TOP_LEFT, 30, 92);
 }
 
 void WatchUi::BuildSettings() {
     lv_obj_set_flex_flow(tile_settings_, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(tile_settings_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_top(tile_settings_, 28, 0);
+    lv_obj_set_style_pad_top(tile_settings_, 48, 0);
     lv_obj_set_style_pad_bottom(tile_settings_, 90, 0);
     lv_obj_set_style_pad_row(tile_settings_, 14, 0);
     lv_obj_add_flag(tile_settings_, LV_OBJ_FLAG_SCROLLABLE);
@@ -654,10 +748,7 @@ void WatchUi::BuildSettings() {
             auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
             self->solar_mode_ = (self->solar_mode_ + 1) % kSolarCount;
             self->SaveSettings();
-            lv_obj_set_style_text_color(self->date_label_, self->SolarColor(), 0);
-            self->UpdatePulseWave(true);
-            self->UpdateSettingsLabels();
-            self->UpdateFace();
+            self->ApplyThemeColor();
         },
         LV_EVENT_CLICKED, this);
 
@@ -849,10 +940,94 @@ void WatchUi::BuildDots() {
     }
 }
 
+void WatchUi::BuildBatteryBar() {
+    // Pílula fixa no topo (lv_layer_top): visível no relógio, grade, Milla, apps e OTA.
+    battery_pill_ = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(battery_pill_);
+    lv_obj_set_size(battery_pill_, LV_SIZE_CONTENT, 28);
+    lv_obj_align(battery_pill_, LV_ALIGN_TOP_MID, 0, 10);
+    lv_obj_set_style_bg_color(battery_pill_, lv_color_hex(0x070C14), 0);
+    lv_obj_set_style_bg_opa(battery_pill_, 220, 0);
+    lv_obj_set_style_radius(battery_pill_, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(battery_pill_, 1, 0);
+    lv_obj_set_style_border_color(battery_pill_, lv_color_hex(0x1E293B), 0);
+    lv_obj_set_style_border_opa(battery_pill_, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_hor(battery_pill_, 12, 0);
+    lv_obj_set_style_pad_ver(battery_pill_, 3, 0);
+    lv_obj_set_flex_flow(battery_pill_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(battery_pill_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(battery_pill_, 8, 0);
+    Passive(battery_pill_);
+
+    // Mini ícone de bateria (corpo 22x14 + preenchimento + polo positivo).
+    lv_obj_t* icon = lv_obj_create(battery_pill_);
+    lv_obj_remove_style_all(icon);
+    lv_obj_set_size(icon, 26, 14);
+    Passive(icon);
+
+    lv_obj_t* body = lv_obj_create(icon);
+    lv_obj_remove_style_all(body);
+    lv_obj_set_size(body, 22, 14);
+    lv_obj_align(body, LV_ALIGN_LEFT_MID, 0, 0);
+    lv_obj_set_style_radius(body, 3, 0);
+    lv_obj_set_style_border_width(body, 2, 0);
+    lv_obj_set_style_border_color(body, lv_color_hex(0x64748B), 0);
+    lv_obj_set_style_border_opa(body, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(body, 2, 0);
+    Passive(body);
+
+    battery_fill_ = lv_obj_create(body);
+    lv_obj_remove_style_all(battery_fill_);
+    lv_obj_set_size(battery_fill_, 14, 6);
+    lv_obj_align(battery_fill_, LV_ALIGN_LEFT_MID, 0, 0);
+    lv_obj_set_style_radius(battery_fill_, 1, 0);
+    lv_obj_set_style_bg_color(battery_fill_, SolarColor(), 0);
+    lv_obj_set_style_bg_opa(battery_fill_, LV_OPA_COVER, 0);
+    Passive(battery_fill_);
+
+    lv_obj_t* nub = lv_obj_create(icon);
+    lv_obj_remove_style_all(nub);
+    lv_obj_set_size(nub, 3, 6);
+    lv_obj_align(nub, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_style_radius(nub, 1, 0);
+    lv_obj_set_style_bg_color(nub, lv_color_hex(0x64748B), 0);
+    lv_obj_set_style_bg_opa(nub, LV_OPA_COVER, 0);
+    Passive(nub);
+
+    clock_battery_label_ = MakeLabel(battery_pill_, FONT_SMALL, 0xCBD5E1, "--%");
+    Passive(clock_battery_label_);
+}
+
+void WatchUi::ApplyThemeColor() {
+    lv_color_t c = SolarColor();
+    lv_obj_set_style_text_color(date_label_, c, 0);
+    for (lv_obj_t* obj : app_theme_labels_) {
+        lv_obj_set_style_text_color(obj, c, 0);
+    }
+    for (lv_obj_t* obj : app_theme_bgs_) {
+        lv_obj_set_style_bg_color(obj, c, 0);
+    }
+    for (lv_obj_t* obj : app_theme_arcs_) {
+        lv_obj_set_style_arc_color(obj, c, LV_PART_INDICATOR);
+    }
+    for (lv_obj_t* obj : app_theme_borders_) {
+        lv_obj_set_style_border_color(obj, c, LV_STATE_PRESSED);
+    }
+    UpdateBattery(true);
+    UpdatePulseWave(true);
+    UpdateSettingsLabels();
+    UpdateFace();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Atualização periódica (task do LVGL, trava já pega)
 
 void WatchUi::Tick() {
+    if (battery_ticks_-- <= 0) {
+        battery_ticks_ = 20;  // 5 s
+        UpdateBattery(false);
+    }
     UpdateClock(false);
     UpdatePulseWave(false);
     UpdateMilla();
@@ -890,6 +1065,48 @@ void WatchUi::Tick() {
     }
 }
 
+void WatchUi::UpdateBattery(bool force) {
+    int level = 0;
+    bool charging = false;
+    if (!host_->WatchBattery(level, charging)) {
+        return;
+    }
+    if (level < 0) {
+        level = 0;
+    } else if (level > 100) {
+        level = 100;
+    }
+    if (!force && level == last_bat_level_ && charging == last_bat_charging_) {
+        return;
+    }
+    last_bat_level_ = level;
+    last_bat_charging_ = charging;
+
+    SetTextFmt(clock_battery_label_, "%d%%%s", level, charging ? "+" : "");
+    lv_color_t text_c = lv_color_hex(charging      ? kColorListen
+                                     : level <= 15 ? kColorDanger
+                                                   : 0xCBD5E1);
+    lv_color_t fill_c = charging      ? lv_color_hex(kColorListen)
+                        : level <= 15 ? lv_color_hex(kColorDanger)
+                                      : SolarColor();
+    lv_obj_set_style_text_color(clock_battery_label_, text_c, 0);
+    if (battery_fill_) {
+        int fill_w = (level == 0) ? 0 : (level * 14 + 50) / 100;
+        if (level > 0 && fill_w < 2) {
+            fill_w = 2;
+        }
+        lv_obj_set_width(battery_fill_, fill_w);
+        lv_obj_set_style_bg_color(battery_fill_, fill_c, 0);
+    }
+
+    if (!charging && level <= 10 && !low_battery_warned_) {
+        low_battery_warned_ = true;
+        ShowToast("Bateria fraca, coloque para carregar", 6000);
+    } else if (charging || level > 15) {
+        low_battery_warned_ = false;
+    }
+}
+
 void WatchUi::UpdateClock(bool force) {
     struct tm now;
     bool valid = TimeValid(now);
@@ -921,23 +1138,6 @@ void WatchUi::UpdateClock(bool force) {
         return;
     }
     last_clock_min_ = minute_key;
-
-    int level = 0;
-    bool charging = false;
-    if (host_->WatchBattery(level, charging)) {
-        SetTextFmt(clock_battery_label_, "%d%%%s", level, charging ? " +" : "");
-        lv_obj_set_style_text_color(clock_battery_label_,
-                                    lv_color_hex(charging ? kColorListen
-                                                 : level <= 15 ? kColorDanger
-                                                               : kColorMuted),
-                                    0);
-        if (!charging && level <= 10 && !low_battery_warned_) {
-            low_battery_warned_ = true;
-            ShowToast("Bateria fraca, coloque para carregar", 6000);
-        } else if (charging || level > 15) {
-            low_battery_warned_ = false;
-        }
-    }
 
     if (!valid) {
         SetText(clock_label_, "--:--");
@@ -1443,6 +1643,7 @@ void WatchUi::GoToTile(lv_obj_t* tile) {
 
 void WatchUi::OnScreenOn() {
     last_clock_min_ = -2;
+    UpdateBattery(true);
     UpdateClock(true);
     UpdatePulseWave(true);
     UpdateTimerPage();
@@ -1701,12 +1902,16 @@ void WatchUi::OpenOta() {
     lv_obj_add_flag(ota_panel_, LV_OBJ_FLAG_CLICKABLE);  // não deixa o toque passar
 
     lv_obj_t* title = MakeLabel(ota_panel_, FONT_SMALL, kColorMuted, "Atualizar pelo Wi-Fi");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 28);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 48);
 
     ota_label_ = MakeLabel(ota_panel_, FONT_SMALL, 0xFFFFFF, "");
     lv_obj_set_width(ota_label_, width_ - 50);
     lv_obj_set_style_text_align(ota_label_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(ota_label_, LV_ALIGN_TOP_MID, 0, 80);
+    lv_obj_align(ota_label_, LV_ALIGN_TOP_MID, 0, 92);
+
+    if (battery_pill_) {
+        lv_obj_move_foreground(battery_pill_);
+    }
 
     ota_progress_ = lv_bar_create(ota_panel_);
     lv_obj_set_size(ota_progress_, width_ - 100, 12);

@@ -10,7 +10,7 @@
                 "CONFIG_USE_DEVICE_AEC=y",
                 "CONFIG_PM_ENABLE=y",
                 "CONFIG_FREERTOS_USE_TICKLESS_IDLE=y",
-                "CONFIG_LV_FONT_MONTSERRAT_48=y",
+                "CONFIG_LV_FONT_MONTSERRAT_28=y",
                 "CONFIG_LV_USE_TILEVIEW=y",
                 "CONFIG_FREERTOS_HZ=1000",
                 "CONFIG_LV_DEF_REFR_PERIOD=16"

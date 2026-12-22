@@ -77,12 +77,13 @@ public:
 
 private:
     enum class TimerState { kIdle, kRunning, kPaused, kRinging };
+    enum class AppIcon { kSymbol, kTimer };
 
     // Um ícone da grade de apps.
     struct AppEntry {
         const char* name;
-        const char* symbol;   // LV_SYMBOL_* (fonte Montserrat)
-        uint32_t color;       // cor do círculo
+        const char* symbol;   // LV_SYMBOL_* (quando icon == kSymbol)
+        AppIcon icon;
         std::function<void()> open;
     };
     static constexpr int kPageCount = 3;  // Apps, Relógio, Milla
@@ -116,15 +117,26 @@ private:
     lv_obj_t* dots_ = nullptr;
     lv_obj_t* dot_[kPageCount] = {};
 
+    // Barra de bateria persistente (visível em todas as telas em lv_layer_top)
+    lv_obj_t* battery_pill_ = nullptr;
+    lv_obj_t* battery_fill_ = nullptr;
+    lv_obj_t* clock_battery_label_ = nullptr;
+    int battery_ticks_ = 0;
+    int last_bat_level_ = -1;
+    bool last_bat_charging_ = false;
+
     // Apps
     std::vector<AppEntry> apps_;
     lv_obj_t* apps_grid_ = nullptr;
+    std::vector<lv_obj_t*> app_theme_labels_;
+    std::vector<lv_obj_t*> app_theme_bgs_;
+    std::vector<lv_obj_t*> app_theme_arcs_;
+    std::vector<lv_obj_t*> app_theme_borders_;
 
     // Relógio (Pulse Line)
     static constexpr int kPulseBarCount = 11;
     lv_obj_t* clock_label_ = nullptr;
     lv_obj_t* date_label_ = nullptr;
-    lv_obj_t* clock_battery_label_ = nullptr;
     lv_obj_t* clock_timer_label_ = nullptr;
     lv_obj_t* pulse_box_ = nullptr;
     lv_obj_t* pulse_bars_[kPulseBarCount] = {};
@@ -222,10 +234,13 @@ private:
     void BuildSystem();
     void BuildSettings();
     void BuildDots();
+    void BuildBatteryBar();
 
     void Tick();  // lv_timer, 250 ms
+    void UpdateBattery(bool force);
     void UpdateClock(bool force);
     void UpdatePulseWave(bool force);
+    void ApplyThemeColor();
     void UpdateMilla();
     void UpdateFace();
     void UpdateTimerPage();
