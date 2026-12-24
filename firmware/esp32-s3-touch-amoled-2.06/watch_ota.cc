@@ -8,10 +8,13 @@
 #include <esp_random.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <vector>
+#include <memory>
 
 #define TAG "WatchOta"
 
@@ -86,18 +89,23 @@ bool WatchOta::Start(std::string& ip, int& code) {
         httpd_register_uri_handler(server_, &info_uri);
     }
 
-    code_ = 1000 + (int)(esp_random() % 9000);
-    code = code_;
+    int next_code = 1000 + (int)(esp_random() % 9000);
+    code_.store(next_code);
+    code = next_code;
     ESP_LOGI(TAG, "Update server on %s:%d", ip_str, kPort);
     return true;
 }
 
-void WatchOta::Stop() {
-    if (server_ != nullptr && !busy_) {
+bool WatchOta::Stop() {
+    if (busy_.load()) {
+        return false;
+    }
+    if (server_ != nullptr) {
         httpd_stop(server_);
         server_ = nullptr;
         ESP_LOGI(TAG, "Update server stopped");
     }
+    return true;
 }
 
 esp_err_t WatchOta::HandleInfo(httpd_req_t* req) {
@@ -116,8 +124,11 @@ esp_err_t WatchOta::HandleUpdate(httpd_req_t* req) {
 
 esp_err_t WatchOta::Receive(httpd_req_t* req) {
     char header[12] = {};
+    char expected[8] = {};
+    snprintf(expected, sizeof(expected), "%04d", code_.load());
     if (httpd_req_get_hdr_value_str(req, "X-Codigo", header, sizeof(header)) != ESP_OK ||
-        atoi(header) != code_) {
+        strcmp(header, expected) != 0) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
         return Reply(req, "403 Forbidden", "Codigo errado: use o codigo mostrado no relogio");
     }
 
@@ -127,9 +138,9 @@ esp_err_t WatchOta::Receive(httpd_req_t* req) {
         return Reply(req, "400 Bad Request", "Tamanho invalido (use build/xiaozhi.bin)");
     }
 
-    std::vector<uint8_t> buf;
-    buf.resize(kChunk);
-    if (buf.size() != kChunk) {
+    std::unique_ptr<uint8_t, decltype(&std::free)> buf(
+        static_cast<uint8_t*>(std::malloc(kChunk)), &std::free);
+    if (!buf) {
         return Reply(req, "500 Internal Server Error", "Sem memória");
     }
 
@@ -154,7 +165,7 @@ esp_err_t WatchOta::Receive(httpd_req_t* req) {
     size_t first = total < kChunk ? total : kChunk;
     int timeouts = 0;
     while (received < first) {
-        int n = httpd_req_recv(req, (char*)buf.data() + received, first - received);
+        int n = httpd_req_recv(req, (char*)buf.get() + received, first - received);
         if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) {
             continue;
         }
@@ -163,11 +174,11 @@ esp_err_t WatchOta::Receive(httpd_req_t* req) {
         }
         received += n;
     }
-    if (buf[0] != ESP_IMAGE_HEADER_MAGIC) {
+    if (buf.get()[0] != ESP_IMAGE_HEADER_MAGIC) {
         return fail("Não é um firmware ESP32", nullptr);
     }
     esp_app_desc_t desc;
-    memcpy(&desc, buf.data() + kDescOffset, sizeof(desc));
+    memcpy(&desc, buf.get() + kDescOffset, sizeof(desc));
     if (desc.magic_word != ESP_APP_DESC_MAGIC_WORD ||
         strncmp(desc.project_name, esp_app_get_description()->project_name,
                 sizeof(desc.project_name)) != 0) {
@@ -178,7 +189,7 @@ esp_err_t WatchOta::Receive(httpd_req_t* req) {
     if (esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK) {
         return fail("Falha ao preparar a flash", nullptr);
     }
-    if (esp_ota_write(handle, buf.data(), received) != ESP_OK) {
+    if (esp_ota_write(handle, buf.get(), received) != ESP_OK) {
         return fail("Erro ao gravar a flash", &handle);
     }
 
@@ -186,7 +197,7 @@ esp_err_t WatchOta::Receive(httpd_req_t* req) {
     timeouts = 0;
     while (received < total) {
         size_t want = total - received < kChunk ? total - received : kChunk;
-        int n = httpd_req_recv(req, (char*)buf.data(), want);
+        int n = httpd_req_recv(req, (char*)buf.get(), want);
         if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) {
             continue;
         }
@@ -194,7 +205,7 @@ esp_err_t WatchOta::Receive(httpd_req_t* req) {
             return fail("Conexão interrompida", &handle);
         }
         timeouts = 0;
-        if (esp_ota_write(handle, buf.data(), n) != ESP_OK) {
+        if (esp_ota_write(handle, buf.get(), n) != ESP_OK) {
             return fail("Erro ao gravar a flash", &handle);
         }
         received += n;

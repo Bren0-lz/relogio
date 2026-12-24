@@ -54,27 +54,28 @@ def main():
             continue
         escolhidos[off] = caminho
 
-    tmp = tempfile.mkdtemp(prefix="flash_partes_")
     total = sum(os.path.getsize(p) for p in escolhidos.values())
     gravado = 0
-    for off, caminho in sorted(escolhidos.items()):
-        dados = open(caminho, "rb").read()
-        nome = os.path.basename(caminho)
-        print(f"{nome}: {len(dados) // 1024} KB em 0x{off:x}")
-        for i in range(0, len(dados), PEDACO):
-            parte = dados[i:i + PEDACO]
-            arq = os.path.join(tmp, f"parte_{off + i:08x}.bin")
-            with open(arq, "wb") as f:
-                f.write(parte)
-            for t in range(1, TENTATIVAS + 1):
-                r = esptool(porta, [hex(off + i), arq], flash_settings)
-                if r.returncode == 0:
-                    break
-                print(f"  0x{off + i:08x}: falhou (tentativa {t})\n{(r.stdout + r.stderr)[-500:]}")
-            else:
-                sys.exit(f"Não consegui gravar 0x{off + i:08x}. Rode de novo.")
-            gravado += len(parte)
-            print(f"  0x{off + i:08x} ok  ({gravado * 100 // total}%)")
+    with tempfile.TemporaryDirectory(prefix="flash_partes_") as tmp:
+        for off, caminho in sorted(escolhidos.items()):
+            with open(caminho, "rb") as f:
+                dados = f.read()
+            nome = os.path.basename(caminho)
+            print(f"{nome}: {len(dados) // 1024} KB em 0x{off:x}")
+            for i in range(0, len(dados), PEDACO):
+                parte = dados[i:i + PEDACO]
+                arq = os.path.join(tmp, f"parte_{off + i:08x}.bin")
+                with open(arq, "wb") as f:
+                    f.write(parte)
+                for t in range(1, TENTATIVAS + 1):
+                    r = esptool(porta, [hex(off + i), arq], flash_settings)
+                    if r.returncode == 0:
+                        break
+                    print(f"  0x{off + i:08x}: falhou (tentativa {t})\n{(r.stdout + r.stderr)[-500:]}")
+                else:
+                    sys.exit(f"Não consegui gravar 0x{off + i:08x}. Rode de novo.")
+                gravado += len(parte)
+                print(f"  0x{off + i:08x} ok  ({gravado * 100 // total}%)")
 
     print("\nPronto. Agora reinicie o relógio (segure o botão de ligar 4 s e ligue de novo,"
           " ou tire e ponha o cabo).")

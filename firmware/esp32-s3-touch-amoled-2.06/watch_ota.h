@@ -24,12 +24,14 @@ public:
 
     // Liga o servidor e sorteia um código novo. false se não há IP.
     bool Start(std::string& ip, int& code);
-    void Stop();
+    // Para o servidor. Retorna false se houver uma atualização em andamento.
+    bool Stop();
     bool IsRunning() const { return server_ != nullptr; }
+    bool IsBusy() const { return busy_.load(); }
 
 private:
     httpd_handle_t server_ = nullptr;
-    int code_ = 0;
+    std::atomic<int> code_{0};
     std::atomic<bool> busy_{false};
     ProgressCallback on_progress_;
     FinishedCallback on_finished_;

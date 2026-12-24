@@ -193,6 +193,7 @@ WatchUi::WatchUi(WatchHost* host, int width, int height)
             auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
             self->UpdateDots();
             self->sys_ticks_ = 0;
+            self->battery_ticks_ = 0;
         },
         LV_EVENT_VALUE_CHANGED, this);
 
@@ -683,6 +684,7 @@ void WatchUi::BuildSettings() {
     SettingsSection("Tela");
     lv_obj_t* r = row("Brilho");
     lv_obj_t* s = slider(r, 5, 100, host_->WatchGetBrightness());
+    brightness_slider_ = s;
     // Arrastando: só muda o painel. Ao soltar: grava (uma escrita na flash por ajuste, não uma a
     // cada passo do arrasto).
     lv_event_cb_t brightness_cb = [](lv_event_t* e) {
@@ -756,6 +758,7 @@ void WatchUi::BuildSettings() {
     SettingsSection("Som");
     r = row("Volume");
     s = slider(r, 0, 100, host_->WatchGetVolume());
+    volume_slider_ = s;
     lv_obj_add_event_cb(
         s,
         [](lv_event_t* e) {
@@ -770,6 +773,7 @@ void WatchUi::BuildSettings() {
 #if CONFIG_USE_DEVICE_AEC
     r = row("Eco (AEC)");
     sw = make_switch(r, Application::GetInstance().GetAecMode() != kAecOff);
+    aec_switch_ = sw;
     lv_obj_add_event_cb(
         sw,
         [](lv_event_t* e) {
@@ -832,9 +836,15 @@ lv_obj_t* WatchUi::SettingsSection(const char* title) {
 lv_obj_t* WatchUi::AddConfirmButton(lv_obj_t* parent, const char* text, const char* confirm_text,
                                     const char* busy_text, uint32_t bg,
                                     std::function<void()> action) {
-    auto* cb = new ConfirmButton{nullptr, text, confirm_text, busy_text, std::move(action)};
-    lv_obj_t* btn = MakeButton(parent, text, width_ - 40, 72, &cb->label, bg);
-    confirm_buttons_.push_back(cb);
+    auto cb = std::make_unique<ConfirmButton>();
+    cb->label = nullptr;
+    cb->text = text;
+    cb->confirm_text = confirm_text;
+    cb->busy_text = busy_text;
+    cb->action = std::move(action);
+    ConfirmButton* raw = cb.get();
+    lv_obj_t* btn = MakeButton(parent, text, width_ - 40, 72, &raw->label, bg);
+    confirm_buttons_.push_back(std::move(cb));
     lv_obj_add_event_cb(
         btn,
         [](lv_event_t* e) {
@@ -850,12 +860,14 @@ lv_obj_t* WatchUi::AddConfirmButton(lv_obj_t* parent, const char* text, const ch
                 SetText(cb->label, cb->confirm_text);
             }
         },
-        LV_EVENT_CLICKED, cb);
+        LV_EVENT_CLICKED, raw);
     return btn;
 }
 
 // Redes salvas: tocar numa rede a coloca em 1º lugar; "Esquecer" (com confirmação) apaga.
 void WatchUi::RebuildWifiList() {
+    wifi_forget_label_ = nullptr;
+    wifi_forget_until_us_ = 0;
     lv_obj_clean(wifi_list_);
     auto& ssids = SsidManager::GetInstance();
     const auto& list = ssids.GetSsidList();
@@ -908,10 +920,18 @@ void WatchUi::RebuildWifiList() {
                 auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
                 auto btn = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
                 lv_obj_t* label = lv_obj_get_child(btn, 0);
-                if (strcmp(lv_label_get_text(label), "Certeza?") != 0) {
-                    lv_label_set_text(label, "Certeza?");
+                int64_t now = esp_timer_get_time();
+                if (self->wifi_forget_label_ != label || now >= self->wifi_forget_until_us_) {
+                    if (self->wifi_forget_label_ != nullptr && self->wifi_forget_label_ != label) {
+                        SetText(self->wifi_forget_label_, "Esquecer");
+                    }
+                    self->wifi_forget_label_ = label;
+                    self->wifi_forget_until_us_ = now + kConfirmUs;
+                    SetText(label, "Certeza?");
                     return;
                 }
+                self->wifi_forget_label_ = nullptr;
+                self->wifi_forget_until_us_ = 0;
                 int index = (int)(uintptr_t)lv_obj_get_user_data(btn);
                 SsidManager::GetInstance().RemoveSsid(index);
                 self->ShowToast("Rede esquecida", 2000);
@@ -1049,11 +1069,16 @@ void WatchUi::Tick() {
     }
 
     int64_t now = esp_timer_get_time();
-    for (ConfirmButton* cb : confirm_buttons_) {
+    for (const auto& cb : confirm_buttons_) {
         if (cb->until_us != 0 && now > cb->until_us) {
             cb->until_us = 0;
             SetText(cb->label, cb->text);
         }
+    }
+    if (wifi_forget_label_ != nullptr && now > wifi_forget_until_us_) {
+        SetText(wifi_forget_label_, "Esquecer");
+        wifi_forget_label_ = nullptr;
+        wifi_forget_until_us_ = 0;
     }
 
     if (ota_open_ && ota_label_) {
@@ -1098,7 +1123,6 @@ void WatchUi::UpdateBattery(bool force) {
         lv_obj_set_width(battery_fill_, fill_w);
         lv_obj_set_style_bg_color(battery_fill_, fill_c, 0);
     }
-
     if (!charging && level <= 10 && !low_battery_warned_) {
         low_battery_warned_ = true;
         ShowToast("Bateria fraca, coloque para carregar", 6000);
@@ -1500,6 +1524,26 @@ void WatchUi::UpdateSettingsLabels() {
     }
 }
 
+void WatchUi::SyncSettingsControls() {
+    if (brightness_slider_) {
+        lv_slider_set_value(brightness_slider_, host_->WatchGetBrightness(), LV_ANIM_OFF);
+    }
+    if (volume_slider_) {
+        lv_slider_set_value(volume_slider_, host_->WatchGetVolume(), LV_ANIM_OFF);
+    }
+#if CONFIG_USE_DEVICE_AEC
+    if (aec_switch_) {
+        if (Application::GetInstance().GetAecMode() != kAecOff) {
+            lv_obj_add_state(aec_switch_, LV_STATE_CHECKED);
+        } else {
+            lv_obj_remove_state(aec_switch_, LV_STATE_CHECKED);
+        }
+    }
+#endif
+    UpdateSettingsLabels();
+    RebuildWifiList();
+}
+
 // Tela cheia de um app: fundo preto, área de conteúdo e a barrinha de baixo. Arrastar o dedo para
 // cima (em qualquer ponto, ou pela barrinha quando o conteúdo rola) fecha e volta para a grade.
 lv_obj_t* WatchUi::CreateAppScreen(lv_obj_t** content_out) {
@@ -1592,6 +1636,8 @@ void WatchUi::OpenApp(lv_obj_t* app) {
         UpdateTimerPage();
     } else if (app == app_stopwatch_) {
         UpdateStopwatchPage();
+    } else if (app == app_settings_) {
+        SyncSettingsControls();
     }
     UpdateDots();
 
@@ -1746,7 +1792,7 @@ void WatchUi::ShowToast(const char* text, int duration_ms) {
 int WatchUi::TimerLeftLocked() const {
     switch (timer_state_.load()) {
         case TimerState::kRunning: {
-            int64_t left = timer_end_us_ - esp_timer_get_time();
+            int64_t left = timer_end_us_.load() - esp_timer_get_time();
             return left <= 0 ? 0 : (int)((left + 999999) / 1000000);
         }
         case TimerState::kPaused:
@@ -1767,13 +1813,13 @@ bool WatchUi::TimerStart(int seconds) {
         return false;
     }
     UiLock lock;
-    timer_set_s_ = seconds;
-    timer_end_us_ = esp_timer_get_time() + (int64_t)seconds * 1000000;
-    timer_end_wall_ = time(nullptr) + seconds;
-    ring_count_ = 0;
-    shown_timer_state_ = -1;  // reescreve o "Termina às"
-    timer_state_ = TimerState::kRunning;
     esp_timer_stop(countdown_timer_);
+    timer_set_s_ = seconds;
+    timer_end_us_.store(esp_timer_get_time() + (int64_t)seconds * 1000000);
+    timer_end_wall_ = time(nullptr) + seconds;
+    ring_count_.store(0);
+    shown_timer_state_ = -1;  // reescreve o "Termina às"
+    timer_state_.store(TimerState::kRunning);
     esp_timer_start_periodic(countdown_timer_, 1000000);
     UpdateTimerPage();
     return true;
@@ -1782,8 +1828,8 @@ bool WatchUi::TimerStart(int seconds) {
 void WatchUi::TimerCancel() {
     UiLock lock;
     esp_timer_stop(countdown_timer_);
-    timer_state_ = TimerState::kIdle;
-    ring_count_ = 0;
+    timer_state_.store(TimerState::kIdle);
+    ring_count_.store(0);
     UpdateTimerPage();
 }
 
@@ -1801,11 +1847,15 @@ void WatchUi::TimerMainButton() {
         case TimerState::kIdle:
             TimerStart(timer_set_s_);
             break;
-        case TimerState::kRunning:
-            timer_paused_left_s_ = TimerLeftLocked();
-            timer_state_ = TimerState::kPaused;
+        case TimerState::kRunning: {
             esp_timer_stop(countdown_timer_);
+            TimerState expected = TimerState::kRunning;
+            int left = TimerLeftLocked();
+            if (timer_state_.compare_exchange_strong(expected, TimerState::kPaused)) {
+                timer_paused_left_s_ = left > 0 ? left : 1;
+            }
             break;
+        }
         case TimerState::kPaused:
             TimerStart(timer_paused_left_s_);
             break;
@@ -1831,20 +1881,26 @@ void WatchUi::TimerAdjust(int delta_s) {
 }
 
 void WatchUi::OnCountdownTick() {
-    TimerState ts = timer_state_;
-    if (ts == TimerState::kRunning && esp_timer_get_time() >= timer_end_us_) {
-        timer_state_ = TimerState::kRinging;
-        ring_count_ = 0;
-        ESP_LOGI(TAG, "Timer finished");
-        jump_to_timer_ = true;
-        host_->WatchWakeScreen();
-        ts = TimerState::kRinging;
+    TimerState ts = timer_state_.load();
+    if (ts == TimerState::kRunning && esp_timer_get_time() >= timer_end_us_.load()) {
+        if (timer_state_.compare_exchange_strong(ts, TimerState::kRinging)) {
+            ring_count_.store(0);
+            ESP_LOGI(TAG, "Timer finished");
+            jump_to_timer_.store(true);
+            host_->WatchWakeScreen();
+            ts = TimerState::kRinging;
+        }
     }
     if (ts == TimerState::kRinging) {
-        if (ring_count_ % 2 == 0) {
-            Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+        int count = ring_count_.fetch_add(1);
+        if (count % 2 == 0) {
+            Application::GetInstance().Schedule([this]() {
+                if (timer_state_.load() == TimerState::kRinging) {
+                    Application::GetInstance().PlaySound(Lang::Sounds::OGG_POPUP);
+                }
+            });
         }
-        if (++ring_count_ >= kRingSeconds) {
+        if (count + 1 >= kRingSeconds) {
             // Para de tocar, mas a tela continua mostrando "Tempo esgotado!" até tocar em Parar.
             esp_timer_stop(countdown_timer_);
         }
@@ -1949,7 +2005,10 @@ void WatchUi::OpenOta() {
 }
 
 void WatchUi::CloseOta() {
-    host_->WatchStopOta();
+    if (!host_->WatchStopOta()) {
+        ShowToast("Atualização em andamento", 2000);
+        return;
+    }
     if (ota_panel_) {
         lv_obj_delete(ota_panel_);
     }

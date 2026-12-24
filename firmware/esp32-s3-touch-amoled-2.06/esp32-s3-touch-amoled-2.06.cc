@@ -123,6 +123,7 @@ public:
             return false;
         }
         t = {};
+        t.tm_isdst = -1;
         t.tm_sec = Bcd(b[0] & 0x7F);
         t.tm_min = Bcd(b[1] & 0x7F);
         t.tm_hour = Bcd(b[2] & 0x3F);
@@ -802,6 +803,7 @@ private:
         esp_lcd_panel_disp_on_off(panel_, false);
         esp_lcd_panel_disp_sleep(panel_, true);
         screen_on_ = false;
+        touch_flag_.store(false);  // descarta toque residual durante o apagamento
 
         gpio_wakeup_enable(TOUCH_INT_PIN, GPIO_INTR_LOW_LEVEL);
         esp_sleep_enable_gpio_wakeup();
@@ -835,8 +837,9 @@ private:
         }
         esp_lcd_panel_disp_on_off(panel_, true);
 
-        if (touch_indev_) {
+        if (touch_indev_ && lvgl_port_lock(1000)) {
             lv_indev_enable(touch_indev_, false);
+            lvgl_port_unlock();
         }
         touch_block_until_us_ = esp_timer_get_time() + kTouchBlockUs;
 
@@ -1171,7 +1174,7 @@ public:
     int WatchGetVolume() override { return GetAudioCodec()->output_volume(); }
     void WatchSetVolume(int percent) override { GetAudioCodec()->SetOutputVolume(percent); }
     bool WatchStartOta(std::string& ip, int& code) override { return ota_->Start(ip, code); }
-    void WatchStopOta() override { ota_->Stop(); }
+    bool WatchStopOta() override { return ota_->Stop(); }
 };
 
 DECLARE_BOARD(WaveshareEsp32s3TouchAMOLED2inch06);

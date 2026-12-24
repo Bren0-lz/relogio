@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -39,7 +40,7 @@ public:
     virtual int WatchGetVolume() = 0;
     virtual void WatchSetVolume(int percent) = 0;
     virtual bool WatchStartOta(std::string& ip, int& code) = 0;  // false = sem Wi-Fi/erro
-    virtual void WatchStopOta() = 0;
+    virtual bool WatchStopOta() = 0;  // false = atualização em andamento
 };
 
 class WatchUi {
@@ -170,10 +171,10 @@ private:
     lv_obj_t* timer_adjust_row_ = nullptr;
     std::atomic<TimerState> timer_state_{TimerState::kIdle};
     int timer_set_s_ = 5 * 60;
-    int64_t timer_end_us_ = 0;
+    std::atomic<int64_t> timer_end_us_{0};
     int timer_paused_left_s_ = 0;
     time_t timer_end_wall_ = 0;
-    int ring_count_ = 0;
+    std::atomic<int> ring_count_{0};
     int shown_timer_state_ = -1;
     std::atomic<bool> jump_to_timer_{false};
     esp_timer_handle_t countdown_timer_ = nullptr;
@@ -191,9 +192,14 @@ private:
     int sys_ticks_ = 0;
 
     // Configurações
+    lv_obj_t* brightness_slider_ = nullptr;
+    lv_obj_t* volume_slider_ = nullptr;
+    lv_obj_t* aec_switch_ = nullptr;
     lv_obj_t* solar_btn_label_ = nullptr;
     lv_obj_t* screen_off_btn_label_ = nullptr;
     lv_obj_t* wifi_list_ = nullptr;
+    lv_obj_t* wifi_forget_label_ = nullptr;
+    int64_t wifi_forget_until_us_ = 0;
 
     // Botão que pede um segundo toque para confirmar (o texto volta sozinho depois de 3 s).
     struct ConfirmButton {
@@ -204,7 +210,7 @@ private:
         std::function<void()> action;
         int64_t until_us = 0;
     };
-    std::vector<ConfirmButton*> confirm_buttons_;
+    std::vector<std::unique_ptr<ConfirmButton>> confirm_buttons_;
 
     // Atualização pelo Wi-Fi
     lv_obj_t* ota_panel_ = nullptr;
@@ -248,6 +254,7 @@ private:
     void UpdateSystemPage();
     void UpdateDots();
     void UpdateSettingsLabels();
+    void SyncSettingsControls();
     void RebuildWifiList();
     lv_obj_t* SettingsSection(const char* title);
     lv_obj_t* AddConfirmButton(lv_obj_t* parent, const char* text, const char* confirm_text,
