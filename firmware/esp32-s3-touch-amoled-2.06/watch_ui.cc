@@ -1492,7 +1492,9 @@ void WatchUi::UpdateSystemPage() {
     snprintf(line, sizeof(line), "PSRAM livre: %u KB\n",
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
     text += line;
-    snprintf(line, sizeof(line), "Firmware: %s", esp_app_get_description()->version);
+    const esp_app_desc_t* desc = esp_app_get_description();
+    snprintf(line, sizeof(line), "Firmware: %s\nBuild: %s %.5s", desc->version, desc->date,
+             desc->time);
     text += line;
 
     SetText(sys_label_, text.c_str());

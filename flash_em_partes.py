@@ -6,7 +6,7 @@ Uso (com o ambiente do ESP-IDF ativo ou só com o esptool instalado):
     python flash_em_partes.py COM5 --so-app     # só o app (+ otadata, para voltar a dar boot no ota_0)
 
 Nunca grava a NVS (0x9000): o relógio continua com o Wi-Fi, o cadastro no xiaozhi e as configurações.
-Depois de gravar, reinicie o relógio (segure o botão de ligar 4 s e ligue de novo, ou tire e ponha o cabo).
+No último bloco, faz hard-reset automático para o relógio já subir com o firmware novo.
 """
 import json
 import os
@@ -21,9 +21,9 @@ TENTATIVAS = 4
 NVS = (0x9000, 0x4000)
 
 
-def esptool(porta, args, flash_settings):
+def esptool(porta, args, flash_settings, after="no-reset"):
     cmd = [sys.executable, "-m", "esptool", "--chip", "esp32s3", "--port", porta,
-           "--after", "no-reset", "write-flash",
+           "--after", after, "write-flash",
            "--flash-mode", flash_settings["flash_mode"],
            "--flash-freq", flash_settings["flash_freq"],
            "--flash-size", flash_settings["flash_size"], *args]
@@ -67,8 +67,10 @@ def main():
                 arq = os.path.join(tmp, f"parte_{off + i:08x}.bin")
                 with open(arq, "wb") as f:
                     f.write(parte)
+                ultimo = (gravado + len(parte) == total)
                 for t in range(1, TENTATIVAS + 1):
-                    r = esptool(porta, [hex(off + i), arq], flash_settings)
+                    r = esptool(porta, [hex(off + i), arq], flash_settings,
+                                after="hard-reset" if ultimo else "no-reset")
                     if r.returncode == 0:
                         break
                     print(f"  0x{off + i:08x}: falhou (tentativa {t})\n{(r.stdout + r.stderr)[-500:]}")
@@ -77,8 +79,8 @@ def main():
                 gravado += len(parte)
                 print(f"  0x{off + i:08x} ok  ({gravado * 100 // total}%)")
 
-    print("\nPronto. Agora reinicie o relógio (segure o botão de ligar 4 s e ligue de novo,"
-          " ou tire e ponha o cabo).")
+    print("\nPronto. O relógio foi reiniciado com o novo firmware"
+          " (se não acender sozinho, segure o botão de ligar por 4 s).")
 
 
 if __name__ == "__main__":
