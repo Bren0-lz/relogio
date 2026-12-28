@@ -91,5 +91,5 @@ Ferramentas: `<nome>_controlar`, `<nome>_abrir` (só o que está em `pc/atalhos.
 
 - Levantar o pulso para acender e falar com a Milla (IMU QMI8658) + contador de passos.
 - Alerta do Claude Code no pulso (hook Stop/Notification).
-- Página "Limites das IAs" (o plano antigo, `PLANOS.md`, ficou no outro PC).
+- Página "Limites das IAs" (plano e código da versão antiga em `antigo/`).
 - Modo intérprete; desligar o Wi-Fi depois de muito tempo em repouso; tela sempre ligada (AOD).
