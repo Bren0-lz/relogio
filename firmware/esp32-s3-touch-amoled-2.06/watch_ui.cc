@@ -336,17 +336,6 @@ void WatchUi::BuildApps() {
         lv_obj_add_flag(cell, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
         app_theme_borders_.push_back(cell);
 
-        // Micro-ponto luminoso no canto superior direito do card.
-        lv_obj_t* dot = lv_obj_create(cell);
-        lv_obj_remove_style_all(dot);
-        lv_obj_set_size(dot, 5, 5);
-        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(dot, SolarColor(), 0);
-        lv_obj_set_style_bg_opa(dot, 150, 0);
-        lv_obj_align(dot, LV_ALIGN_TOP_RIGHT, -14, 14);
-        Passive(dot);
-        app_theme_bgs_.push_back(dot);
-
         // Emblema compacto do ícone (46x46).
         lv_obj_t* icon = lv_obj_create(cell);
         lv_obj_remove_style_all(icon);
