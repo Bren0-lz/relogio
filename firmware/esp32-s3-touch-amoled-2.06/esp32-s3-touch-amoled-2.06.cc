@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <ctime>
 #include <vector>
 
@@ -407,6 +408,7 @@ private:
     std::atomic<bool> touch_flag_{false};
     std::atomic<bool> wake_request_{false};
     bool panel_cut_ = false;
+    bool wifi_sleeping_ = false;
     int64_t touch_block_until_us_ = 0;
     int64_t next_rtc_save_us_ = 3LL * 60 * 1000 * 1000;
     esp_timer_handle_t confirm_timer_ = nullptr;
@@ -706,6 +708,32 @@ private:
                 return std::string("{\"timer_remaining_seconds\":") + std::to_string(timer) +
                        ",\"stopwatch_seconds\":" + std::to_string(sw) + "}";
             });
+
+        mcp_server.AddTool("self.watch.weather.set_city",
+            "Set the city and coordinates (decimal strings, e.g. '-22.9068', '-43.1729') for the "
+            "watch's Clima (weather) app and refresh the forecast.",
+            PropertyList({Property("city", kPropertyTypeString),
+                          Property("latitude", kPropertyTypeString),
+                          Property("longitude", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                auto ui = Ui();
+                if (ui == nullptr) {
+                    return false;
+                }
+                std::string city = properties["city"].value<std::string>();
+                std::string lat_s = properties["latitude"].value<std::string>();
+                std::string lon_s = properties["longitude"].value<std::string>();
+                char* end_lat = nullptr;
+                char* end_lon = nullptr;
+                double lat = std::strtod(lat_s.c_str(), &end_lat);
+                double lon = std::strtod(lon_s.c_str(), &end_lon);
+                if (city.empty() || end_lat == lat_s.c_str() || end_lon == lon_s.c_str() ||
+                    lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
+                    return std::unexpected(std::string("invalid city or coordinates"));
+                }
+                ui->SetWeatherLocation(city, lat, lon);
+                return true;
+            });
     }
 
     // -----------------------------------------------------------------------------------------
@@ -807,8 +835,9 @@ private:
 
         gpio_wakeup_enable(TOUCH_INT_PIN, GPIO_INTR_LOW_LEVEL);
         esp_sleep_enable_gpio_wakeup();
+        SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         ConfigureStandbyPm();
-        ESP_LOGI(TAG, "Light Sleep standby active (audio/LVGL paused, Wi-Fi connected)");
+        ESP_LOGI(TAG, "Light Sleep standby active (audio/LVGL paused, Wi-Fi low power)");
     }
 
     void CutPanelPower() {
@@ -817,8 +846,31 @@ private:
         ESP_LOGI(TAG, "Panel supply OFF (ALDO2)");
     }
 
+    void SleepWifi() {
+        wifi_sleeping_ = true;
+        esp_timer_stop(connect_timer_);
+        WifiManager::GetInstance().StopStation();
+        ESP_LOGI(TAG, "Wi-Fi OFF after standby (power save)");
+    }
+
+    void WakeWifi() {
+        if (!wifi_sleeping_) {
+            return;
+        }
+        wifi_sleeping_ = false;
+        Application::GetInstance().Schedule([]() {
+            auto& wifi = WifiManager::GetInstance();
+            if (!wifi.IsConfigMode() && !SsidManager::GetInstance().GetSsidList().empty()) {
+                wifi.StartStation();
+            }
+        });
+        ESP_LOGI(TAG, "Wi-Fi ON (resuming station)");
+    }
+
     void ScreenOn() {
         ConfigureActivePm();
+        SetPowerSaveLevel(PowerSaveLevel::BALANCED);
+        WakeWifi();
         gpio_wakeup_disable(TOUCH_INT_PIN);
         gpio_set_intr_type(TOUCH_INT_PIN, GPIO_INTR_NEGEDGE);
         gpio_intr_enable(TOUCH_INT_PIN);
@@ -1027,6 +1079,18 @@ private:
                 if (!panel_cut_ && kPanelPowerCutUs > 0 && now - off_since > kPanelPowerCutUs) {
                     CutPanelPower();
                 }
+                if (wifi_sleeping_) {
+                    if (pmic_->IsVbusPresent()) {
+                        WakeWifi();
+                    }
+                } else if (!pmic_->IsVbusPresent() && state == kDeviceStateIdle &&
+                           !WifiManager::GetInstance().IsConfigMode()) {
+                    auto ui = Ui();
+                    int wifi_min = ui ? ui->WifiSleepMinutes() : 5;
+                    if (wifi_min > 0 && now - off_since > (int64_t)wifi_min * 60LL * 1000000LL) {
+                        SleepWifi();
+                    }
+                }
             }
         }
     }
@@ -1125,6 +1189,7 @@ public:
     void WatchSettingsChanged() override { RequestWake(); }
     void WatchPowerOff() override { pmic_->PowerOff(); }
     void WatchEnterWifiConfig() override {
+        wifi_sleeping_ = false;
         Application::GetInstance().Schedule([this]() {
             // Configuração cancelada antes (ainda procurando redes): o xiaozhi não reabre o modo a
             // partir desse estado, então reabre direto.

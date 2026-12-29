@@ -11,12 +11,15 @@
 #pragma once
 
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <lvgl.h>
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -64,6 +67,9 @@ public:
     int StopwatchSeconds();
     bool IsAlarmRinging() const { return timer_state_ == TimerState::kRinging; }
 
+    // Clima (ferramenta MCP). Qualquer task.
+    void SetWeatherLocation(const std::string& city, double lat, double lon);
+
     // Atualização pelo Wi-Fi: chamadas pelo servidor (outra task).
     void OtaProgress(int percent);
     void OtaFinished(bool ok, const char* message);
@@ -72,13 +78,14 @@ public:
     // Configurações guardadas (namespace "watch").
     int ScreenOffSeconds() const { return screen_off_s_; }
     bool UsbAwake() const { return usb_awake_; }
+    int WifiSleepMinutes() const { return wifi_sleep_min_; }
 
     // Depois que a tela acende de novo (com a trava já pega).
     void OnScreenOn();
 
 private:
     enum class TimerState { kIdle, kRunning, kPaused, kRinging };
-    enum class AppIcon { kSymbol, kTimer };
+    enum class AppIcon { kSymbol, kTimer, kWeather };
 
     // Um ícone da grade de apps.
     struct AppEntry {
@@ -97,6 +104,7 @@ private:
     int screen_off_s_ = 30;
     bool usb_awake_ = true;
     int solar_mode_ = 0;
+    int wifi_sleep_min_ = 5;
 
     // Objetos
     lv_obj_t* screen_ = nullptr;
@@ -107,10 +115,12 @@ private:
     // Apps em tela cheia: app_* é a tela (fica escondida), tile_* é a área de conteúdo dela.
     lv_obj_t* app_timer_ = nullptr;
     lv_obj_t* app_stopwatch_ = nullptr;
+    lv_obj_t* app_weather_ = nullptr;
     lv_obj_t* app_system_ = nullptr;
     lv_obj_t* app_settings_ = nullptr;
     lv_obj_t* tile_timer_ = nullptr;
     lv_obj_t* tile_stopwatch_ = nullptr;
+    lv_obj_t* tile_weather_ = nullptr;
     lv_obj_t* tile_system_ = nullptr;
     lv_obj_t* tile_settings_ = nullptr;
     lv_obj_t* open_app_ = nullptr;
@@ -187,6 +197,41 @@ private:
     int64_t sw_start_us_ = 0;
     int64_t sw_accum_us_ = 0;
 
+    // Clima
+    struct WeatherData {
+        std::string city;
+        int temp = 0;
+        int feels = 0;
+        int temp_max = 0;
+        int temp_min = 0;
+        int humidity = 0;
+        int rain_prob = 0;
+        int wind_kmh = 0;
+        int code = 0;
+        std::string updated_at;
+        bool valid = false;
+    };
+    lv_obj_t* weather_city_label_ = nullptr;
+    lv_obj_t* weather_temp_label_ = nullptr;
+    lv_obj_t* weather_unit_label_ = nullptr;
+    lv_obj_t* weather_cond_label_ = nullptr;
+    lv_obj_t* weather_range_label_ = nullptr;
+    lv_obj_t* weather_feels_label_ = nullptr;
+    lv_obj_t* weather_rain_label_ = nullptr;
+    lv_obj_t* weather_hum_label_ = nullptr;
+    lv_obj_t* weather_meta_label_ = nullptr;
+    lv_obj_t* weather_btn_label_ = nullptr;
+    TaskHandle_t weather_task_ = nullptr;
+    std::mutex weather_mutex_;
+    std::atomic<bool> weather_fetching_{false};
+    bool weather_ready_ = false;
+    WeatherData weather_data_;
+    std::string weather_error_;
+    int64_t weather_last_ok_us_ = 0;
+    std::string weather_city_;
+    std::string weather_lat_;
+    std::string weather_lon_;
+
     // Sistema
     lv_obj_t* sys_label_ = nullptr;
     int sys_ticks_ = 0;
@@ -197,6 +242,7 @@ private:
     lv_obj_t* aec_switch_ = nullptr;
     lv_obj_t* solar_btn_label_ = nullptr;
     lv_obj_t* screen_off_btn_label_ = nullptr;
+    lv_obj_t* wifi_sleep_btn_label_ = nullptr;
     lv_obj_t* wifi_list_ = nullptr;
     lv_obj_t* wifi_forget_label_ = nullptr;
     int64_t wifi_forget_until_us_ = 0;
@@ -237,6 +283,7 @@ private:
     void BuildMilla();
     void BuildTimer();
     void BuildStopwatch();
+    void BuildWeather();
     void BuildSystem();
     void BuildSettings();
     void BuildDots();
@@ -251,6 +298,9 @@ private:
     void UpdateFace();
     void UpdateTimerPage();
     void UpdateStopwatchPage();
+    void RequestWeather(bool force);
+    void FetchWeather();
+    void ApplyWeather();
     void UpdateSystemPage();
     void UpdateDots();
     void UpdateSettingsLabels();

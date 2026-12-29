@@ -2,9 +2,11 @@
 
 #include "application.h"
 #include "assets/lang_config.h"
+#include "board.h"
 #include "settings.h"
 #include "ssid_manager.h"
 
+#include <cJSON.h>
 #include <esp_app_desc.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -12,7 +14,9 @@
 #include <esp_system.h>
 #include <esp_netif.h>
 #include <esp_wifi.h>
+#include <freertos/idf_additions.h>
 
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -61,6 +65,27 @@ void TapMilla(lv_event_t* e) { static_cast<WatchUi*>(lv_event_get_user_data(e))-
 
 constexpr int kScreenOffOptions[] = {15, 30, 60, 120, 0};
 constexpr int kScreenOffCount = sizeof(kScreenOffOptions) / sizeof(kScreenOffOptions[0]);
+
+constexpr int kWifiSleepOptions[] = {5, 15, 30, 0};
+constexpr int kWifiSleepCount = sizeof(kWifiSleepOptions) / sizeof(kWifiSleepOptions[0]);
+
+constexpr int64_t kWeatherCacheUs = 15LL * 60 * 1000 * 1000;
+constexpr size_t kWeatherMaxBody = 4096;
+
+const char* WeatherCodeDesc(int code) {
+    if (code == 0) return "Céu limpo";
+    if (code == 1) return "Predom. limpo";
+    if (code == 2) return "Parc. nublado";
+    if (code == 3) return "Nublado";
+    if (code == 45 || code == 48) return "Neblina";
+    if (code >= 51 && code <= 57) return "Garoa";
+    if (code == 61 || code == 80) return "Chuva fraca";
+    if (code == 63 || code == 81) return "Chuva";
+    if (code == 65 || code == 82) return "Chuva forte";
+    if (code >= 71 && code <= 77) return "Neve";
+    if (code >= 95) return "Tempestade";
+    return "Tempo variável";
+}
 
 constexpr const char* kWeekdays[] = {"Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"};
 
@@ -185,6 +210,7 @@ WatchUi::WatchUi(WatchHost* host, int width, int height)
     // Apps em tela cheia (por cima das páginas, escondidos até abrir pela grade).
     app_timer_ = CreateAppScreen(&tile_timer_);
     app_stopwatch_ = CreateAppScreen(&tile_stopwatch_);
+    app_weather_ = CreateAppScreen(&tile_weather_);
     app_system_ = CreateAppScreen(&tile_system_);
     app_settings_ = CreateAppScreen(&tile_settings_);
     lv_obj_add_event_cb(
@@ -203,6 +229,7 @@ WatchUi::WatchUi(WatchHost* host, int width, int height)
     BuildMilla();
     BuildTimer();
     BuildStopwatch();
+    BuildWeather();
     BuildSystem();
     BuildSettings();
     BuildDots();
@@ -220,6 +247,18 @@ WatchUi::WatchUi(WatchHost* host, int width, int height)
     args.skip_unhandled_events = true;
     ESP_ERROR_CHECK(esp_timer_create(&args, &countdown_timer_));
 
+    // Task leve em PSRAM para buscar clima (Open-Meteo) sem travar o LVGL.
+    xTaskCreatePinnedToCoreWithCaps(
+        [](void* arg) {
+            auto* self = static_cast<WatchUi*>(arg);
+            while (true) {
+                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+                self->FetchWeather();
+                self->weather_fetching_.store(false);
+            }
+        },
+        "watch_weather", 8192, this, 2, &weather_task_, 0, MALLOC_CAP_SPIRAM);
+
     ui_timer_ = lv_timer_create(
         [](lv_timer_t* t) { static_cast<WatchUi*>(lv_timer_get_user_data(t))->Tick(); }, 250,
         this);
@@ -232,8 +271,8 @@ WatchUi::WatchUi(WatchHost* host, int width, int height)
     UpdateStopwatchPage();
     UpdateDots();
 
-    ESP_LOGI(TAG, "Watch UI created (Pulse Line + Milla Full Face, screen_off=%lus)",
-             (unsigned long)screen_off_s_);
+    ESP_LOGI(TAG, "Watch UI created (Pulse Line + Milla Full Face, screen_off=%lus, wifi_sleep=%dm)",
+             (unsigned long)screen_off_s_, wifi_sleep_min_);
 }
 
 WatchUi::~WatchUi() {
@@ -243,6 +282,10 @@ WatchUi::~WatchUi() {
     }
     if (ui_timer_) {
         lv_timer_delete(ui_timer_);
+    }
+    if (weather_task_) {
+        vTaskDelete(weather_task_);
+        weather_task_ = nullptr;
     }
     if (battery_pill_) {
         lv_obj_delete(battery_pill_);
@@ -254,11 +297,18 @@ void WatchUi::LoadSettings() {
     screen_off_s_ = settings.GetInt("screen_off_s", 30);
     usb_awake_ = settings.GetBool("usb_awake", true);
     solar_mode_ = settings.GetInt("theme_color", 0);
+    wifi_sleep_min_ = settings.GetInt("wifi_sleep_min", 5);
+    weather_city_ = settings.GetString("weather_city", "");
+    weather_lat_ = settings.GetString("weather_lat", "");
+    weather_lon_ = settings.GetString("weather_lon", "");
     if (solar_mode_ < 0 || solar_mode_ >= kSolarCount) {
         solar_mode_ = 0;
     }
     if (screen_off_s_ < 0) {
         screen_off_s_ = 30;
+    }
+    if (wifi_sleep_min_ < 0) {
+        wifi_sleep_min_ = 5;
     }
 }
 
@@ -267,6 +317,7 @@ void WatchUi::SaveSettings() {
     settings.SetInt("screen_off_s", screen_off_s_);
     settings.SetBool("usb_awake", usb_awake_);
     settings.SetInt("theme_color", solar_mode_);
+    settings.SetInt("wifi_sleep_min", wifi_sleep_min_);
 }
 
 lv_color_t WatchUi::SolarColor() const {
@@ -278,6 +329,7 @@ void WatchUi::RegisterApps() {
     apps_ = {
         {"Timer", nullptr, AppIcon::kTimer, [this]() { OpenApp(app_timer_); }},
         {"Cronômetro", LV_SYMBOL_PLAY, AppIcon::kSymbol, [this]() { OpenApp(app_stopwatch_); }},
+        {"Clima", nullptr, AppIcon::kWeather, [this]() { OpenApp(app_weather_); }},
         {"Sistema", LV_SYMBOL_BARS, AppIcon::kSymbol, [this]() { OpenApp(app_system_); }},
         {"Configurações", LV_SYMBOL_SETTINGS, AppIcon::kSymbol, [this]() { OpenApp(app_settings_); }},
         {"Atualizar", LV_SYMBOL_DOWNLOAD, AppIcon::kSymbol, [this]() { OpenOta(); }},
@@ -395,6 +447,35 @@ void WatchUi::BuildApps() {
             lv_obj_align(pivot, LV_ALIGN_CENTER, 0, 3);
             Passive(pivot);
             app_theme_bgs_.push_back(pivot);
+        } else if (app.icon == AppIcon::kWeather) {
+            // Ícone customizado de Clima: sol na cor do tema + nuvem minimalista.
+            lv_obj_t* sun = lv_obj_create(icon);
+            lv_obj_remove_style_all(sun);
+            lv_obj_set_size(sun, 14, 14);
+            lv_obj_set_style_radius(sun, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(sun, SolarColor(), 0);
+            lv_obj_set_style_bg_opa(sun, LV_OPA_COVER, 0);
+            lv_obj_align(sun, LV_ALIGN_CENTER, 7, -6);
+            Passive(sun);
+            app_theme_bgs_.push_back(sun);
+
+            lv_obj_t* puff = lv_obj_create(icon);
+            lv_obj_remove_style_all(puff);
+            lv_obj_set_size(puff, 13, 13);
+            lv_obj_set_style_radius(puff, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(puff, lv_color_hex(0xF8FAFC), 0);
+            lv_obj_set_style_bg_opa(puff, LV_OPA_COVER, 0);
+            lv_obj_align(puff, LV_ALIGN_CENTER, -3, -1);
+            Passive(puff);
+
+            lv_obj_t* cloud = lv_obj_create(icon);
+            lv_obj_remove_style_all(cloud);
+            lv_obj_set_size(cloud, 26, 11);
+            lv_obj_set_style_radius(cloud, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(cloud, lv_color_hex(0xF8FAFC), 0);
+            lv_obj_set_style_bg_opa(cloud, LV_OPA_COVER, 0);
+            lv_obj_align(cloud, LV_ALIGN_CENTER, -2, 5);
+            Passive(cloud);
         } else {
             lv_obj_t* sym = MakeLabel(icon, &lv_font_montserrat_28,
                                       kSolarOptions[solar_mode_].color, app.symbol);
@@ -620,6 +701,100 @@ void WatchUi::BuildStopwatch() {
         LV_EVENT_CLICKED, this);
 }
 
+void WatchUi::BuildWeather() {
+    lv_obj_t* title = MakeLabel(tile_weather_, FONT_SMALL, kColorMuted, "Clima");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 48);
+
+    weather_city_label_ = MakeLabel(tile_weather_, FONT_SMALL, kSolarOptions[solar_mode_].color,
+                                    weather_city_.empty() ? "Localizando..." : weather_city_.c_str());
+    lv_obj_set_width(weather_city_label_, width_ - 48);
+    lv_obj_set_style_text_align(weather_city_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(weather_city_label_, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_align(weather_city_label_, LV_ALIGN_TOP_MID, 0, 74);
+    app_theme_labels_.push_back(weather_city_label_);
+
+    // Card principal de temperatura e condição.
+    lv_obj_t* hero = lv_obj_create(tile_weather_);
+    lv_obj_remove_style_all(hero);
+    lv_obj_set_size(hero, width_ - 44, 152);
+    lv_obj_align(hero, LV_ALIGN_TOP_MID, 0, 108);
+    lv_obj_set_style_radius(hero, 26, 0);
+    lv_obj_set_style_bg_color(hero, lv_color_hex(0x070C14), 0);
+    lv_obj_set_style_bg_opa(hero, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(hero, 1, 0);
+    lv_obj_set_style_border_color(hero, lv_color_hex(0x1E293B), 0);
+    lv_obj_set_style_border_opa(hero, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(hero, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t* temp_row = lv_obj_create(hero);
+    lv_obj_remove_style_all(temp_row);
+    lv_obj_set_size(temp_row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_align(temp_row, LV_ALIGN_TOP_MID, 0, 10);
+    lv_obj_set_flex_flow(temp_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(temp_row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(temp_row, 4, 0);
+
+    weather_temp_label_ = MakeLabel(temp_row, FONT_DIGITS, 0xFFFFFF, "--");
+    weather_unit_label_ = MakeLabel(temp_row, FONT_TEXT, kSolarOptions[solar_mode_].color, "°C");
+    lv_obj_set_style_pad_top(weather_unit_label_, 8, 0);
+    app_theme_labels_.push_back(weather_unit_label_);
+
+    weather_cond_label_ = MakeLabel(hero, FONT_SMALL, 0xE2E8F0, "Toque em Atualizar");
+    lv_obj_align(weather_cond_label_, LV_ALIGN_BOTTOM_MID, 0, -34);
+
+    weather_range_label_ = MakeLabel(hero, FONT_SMALL, 0x64748B, "");
+    lv_obj_align(weather_range_label_, LV_ALIGN_BOTTOM_MID, 0, -10);
+
+    // Linha de 3 mini-cards: Sensação, Chuva e Umidade.
+    lv_obj_t* metrics = lv_obj_create(tile_weather_);
+    lv_obj_remove_style_all(metrics);
+    lv_obj_set_size(metrics, width_ - 44, 88);
+    lv_obj_align(metrics, LV_ALIGN_TOP_MID, 0, 272);
+    lv_obj_set_flex_flow(metrics, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(metrics, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+
+    auto make_card = [&](const char* caption, lv_obj_t** val_out) {
+        lv_obj_t* c = lv_obj_create(metrics);
+        lv_obj_remove_style_all(c);
+        lv_obj_set_size(c, 114, 86);
+        lv_obj_set_style_radius(c, 22, 0);
+        lv_obj_set_style_bg_color(c, lv_color_hex(0x070C14), 0);
+        lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(c, 1, 0);
+        lv_obj_set_style_border_color(c, lv_color_hex(0x1E293B), 0);
+        lv_obj_set_style_border_opa(c, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t* cap = MakeLabel(c, FONT_SMALL, 0x64748B, caption);
+        lv_obj_align(cap, LV_ALIGN_TOP_MID, 0, 12);
+        lv_obj_t* val = MakeLabel(c, FONT_TEXT, 0xF8FAFC, "--");
+        lv_obj_align(val, LV_ALIGN_BOTTOM_MID, 0, -12);
+        *val_out = val;
+    };
+    make_card("Sensação", &weather_feels_label_);
+    make_card("Chuva", &weather_rain_label_);
+    make_card("Umidade", &weather_hum_label_);
+
+    weather_meta_label_ = MakeLabel(tile_weather_, FONT_SMALL, 0x64748B, "");
+    lv_obj_set_width(weather_meta_label_, width_ - 48);
+    lv_obj_set_style_text_align(weather_meta_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(weather_meta_label_, LV_ALIGN_TOP_MID, 0, 370);
+
+    lv_obj_t* btn = MakeButton(tile_weather_, "Atualizar", 190, 54, &weather_btn_label_, 0x0C1626);
+    lv_obj_set_style_border_width(btn, 1, 0);
+    lv_obj_set_style_border_color(btn, lv_color_hex(0x1E293B), 0);
+    lv_obj_set_style_border_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_align(btn, LV_ALIGN_TOP_MID, 0, 404);
+    lv_obj_add_event_cb(
+        btn,
+        [](lv_event_t* e) {
+            static_cast<WatchUi*>(lv_event_get_user_data(e))->RequestWeather(true);
+        },
+        LV_EVENT_CLICKED, this);
+}
+
 void WatchUi::BuildSystem() {
     lv_obj_t* title = MakeLabel(tile_system_, FONT_SMALL, kColorMuted, "Sistema");
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 48);
@@ -778,6 +953,26 @@ void WatchUi::BuildSettings() {
 
     // ---- Wi-Fi ----
     SettingsSection("Wi-Fi  (a 1ª rede é tentada primeiro)");
+    r = row("Desligar Wi-Fi");
+    b = MakeButton(r, "", 150, 54, &wifi_sleep_btn_label_, 0x2A2A2A);
+    lv_obj_align(b, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_add_event_cb(
+        b,
+        [](lv_event_t* e) {
+            auto self = static_cast<WatchUi*>(lv_event_get_user_data(e));
+            int idx = 0;
+            for (int i = 0; i < kWifiSleepCount; i++) {
+                if (kWifiSleepOptions[i] == self->wifi_sleep_min_) {
+                    idx = i;
+                }
+            }
+            self->wifi_sleep_min_ = kWifiSleepOptions[(idx + 1) % kWifiSleepCount];
+            self->SaveSettings();
+            self->UpdateSettingsLabels();
+            self->host_->WatchSettingsChanged();
+        },
+        LV_EVENT_CLICKED, this);
+
     wifi_list_ = lv_obj_create(tile_settings_);
     lv_obj_remove_style_all(wifi_list_);
     lv_obj_set_size(wifi_list_, width_ - 40, LV_SIZE_CONTENT);
@@ -1053,6 +1248,7 @@ void WatchUi::Tick() {
             UpdateSystemPage();
         }
     }
+    ApplyWeather();
     if (jump_to_timer_.exchange(false) && !ota_open_) {
         OpenApp(app_timer_);
     }
@@ -1513,6 +1709,13 @@ void WatchUi::UpdateSettingsLabels() {
     } else {
         SetTextFmt(screen_off_btn_label_, "%d s", screen_off_s_);
     }
+    if (wifi_sleep_btn_label_) {
+        if (wifi_sleep_min_ == 0) {
+            SetText(wifi_sleep_btn_label_, "Nunca");
+        } else {
+            SetTextFmt(wifi_sleep_btn_label_, "%d min", wifi_sleep_min_);
+        }
+    }
 }
 
 void WatchUi::SyncSettingsControls() {
@@ -1627,6 +1830,8 @@ void WatchUi::OpenApp(lv_obj_t* app) {
         UpdateTimerPage();
     } else if (app == app_stopwatch_) {
         UpdateStopwatchPage();
+    } else if (app == app_weather_) {
+        RequestWeather(false);
     } else if (app == app_settings_) {
         SyncSettingsControls();
     }
@@ -2032,3 +2237,241 @@ void WatchUi::OtaFinished(bool ok, const char* message) {
         SetTextFmt(ota_label_, "%s\n\n%s. Tente de novo.", ota_header_.c_str(), message);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Clima (geolocalização automática por IP + Open-Meteo, sem chave de API)
+
+void WatchUi::SetWeatherLocation(const std::string& city, double lat, double lon) {
+    char lat_buf[24];
+    char lon_buf[24];
+    snprintf(lat_buf, sizeof(lat_buf), "%.4f", lat);
+    snprintf(lon_buf, sizeof(lon_buf), "%.4f", lon);
+    {
+        std::lock_guard<std::mutex> lock(weather_mutex_);
+        weather_city_ = city;
+        weather_lat_ = lat_buf;
+        weather_lon_ = lon_buf;
+    }
+    Settings settings("watch", true);
+    settings.SetString("weather_city", city);
+    settings.SetString("weather_lat", lat_buf);
+    settings.SetString("weather_lon", lon_buf);
+
+    UiLock lock;
+    weather_last_ok_us_ = 0;
+    if (weather_city_label_) {
+        SetText(weather_city_label_, city.c_str());
+    }
+    RequestWeather(true);
+}
+
+void WatchUi::RequestWeather(bool force) {
+    if (weather_task_ == nullptr || weather_fetching_.load()) {
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    if (!force && weather_last_ok_us_ != 0 && now - weather_last_ok_us_ < kWeatherCacheUs) {
+        return;
+    }
+    weather_fetching_.store(true);
+    if (weather_btn_label_) {
+        SetText(weather_btn_label_, "Atualizando...");
+    }
+    if (weather_meta_label_ && weather_last_ok_us_ == 0) {
+        SetText(weather_meta_label_, "Buscando previsão...");
+    }
+    xTaskNotifyGive(weather_task_);
+}
+
+// Roda na task watch_weather (PSRAM): apenas rede + JSON, nunca toca no LVGL.
+void WatchUi::FetchWeather() {
+    std::string city;
+    std::string lat;
+    std::string lon;
+    {
+        std::lock_guard<std::mutex> lock(weather_mutex_);
+        city = weather_city_;
+        lat = weather_lat_;
+        lon = weather_lon_;
+    }
+
+    auto http_get = [](const std::string& url, std::string& body, std::string& err) -> bool {
+        auto* network = Board::GetInstance().GetNetwork();
+        auto http = network != nullptr ? network->CreateHttp(3) : nullptr;
+        if (!http) {
+            err = "Sem rede Wi-Fi";
+            return false;
+        }
+        http->SetTimeout(8000);
+        body.clear();
+        if (auto opened = http->Open("GET", url); !opened) {
+            err = "Sem conexão com a internet";
+            http->Close();
+            return false;
+        }
+        if (auto status = http->GetStatusCode(); !status || *status != 200) {
+            err = "Serviço indisponível";
+            http->Close();
+            return false;
+        }
+        char buf[512];
+        while (body.size() <= kWeatherMaxBody) {
+            auto n = http->Read(buf, sizeof(buf));
+            if (!n || *n <= 0) {
+                break;
+            }
+            body.append(buf, *n);
+        }
+        http->Close();
+        if (body.empty() || body.size() > kWeatherMaxBody) {
+            err = "Resposta inválida";
+            return false;
+        }
+        return true;
+    };
+
+    WeatherData data;
+    std::string error;
+    std::string body;
+
+    // 1. Se ainda não há cidade/coordenadas salvas, descobre automaticamente pelo IP.
+    if (lat.empty() || lon.empty()) {
+        if (!http_get("http://ip-api.com/json/?fields=status,city,lat,lon", body, error)) {
+            std::lock_guard<std::mutex> lock(weather_mutex_);
+            weather_error_ = error;
+            weather_ready_ = true;
+            return;
+        }
+        cJSON* root = cJSON_Parse(body.c_str());
+        cJSON* st = root ? cJSON_GetObjectItem(root, "status") : nullptr;
+        cJSON* jlat = root ? cJSON_GetObjectItem(root, "lat") : nullptr;
+        cJSON* jlon = root ? cJSON_GetObjectItem(root, "lon") : nullptr;
+        cJSON* jcity = root ? cJSON_GetObjectItem(root, "city") : nullptr;
+        if (cJSON_IsString(st) && strcmp(st->valuestring, "success") == 0 &&
+            cJSON_IsNumber(jlat) && cJSON_IsNumber(jlon)) {
+            char lat_buf[24];
+            char lon_buf[24];
+            snprintf(lat_buf, sizeof(lat_buf), "%.4f", jlat->valuedouble);
+            snprintf(lon_buf, sizeof(lon_buf), "%.4f", jlon->valuedouble);
+            lat = lat_buf;
+            lon = lon_buf;
+            city = (cJSON_IsString(jcity) && jcity->valuestring) ? jcity->valuestring : "Local";
+            {
+                std::lock_guard<std::mutex> lock(weather_mutex_);
+                weather_city_ = city;
+                weather_lat_ = lat;
+                weather_lon_ = lon;
+            }
+            Settings settings("watch", true);
+            settings.SetString("weather_city", city);
+            settings.SetString("weather_lat", lat);
+            settings.SetString("weather_lon", lon);
+        } else {
+            error = "Não achei sua localização";
+        }
+        cJSON_Delete(root);
+        if (!error.empty()) {
+            std::lock_guard<std::mutex> lock(weather_mutex_);
+            weather_error_ = error;
+            weather_ready_ = true;
+            return;
+        }
+    }
+
+    // 2. Consulta previsão atual + máxima/mínima/chuva no Open-Meteo.
+    std::string url = "https://api.open-meteo.com/v1/forecast?latitude=" + lat +
+                      "&longitude=" + lon +
+                      "&current=temperature_2m,relative_humidity_2m,apparent_temperature,"
+                      "weather_code,wind_speed_10m"
+                      "&daily=temperature_2m_max,temperature_2m_min,"
+                      "precipitation_probability_max&timezone=auto&forecast_days=1";
+    if (http_get(url, body, error)) {
+        cJSON* root = cJSON_Parse(body.c_str());
+        cJSON* cur = root ? cJSON_GetObjectItem(root, "current") : nullptr;
+        cJSON* daily = root ? cJSON_GetObjectItem(root, "daily") : nullptr;
+        auto num = [](cJSON* obj, const char* key, double def) -> double {
+            cJSON* v = obj ? cJSON_GetObjectItem(obj, key) : nullptr;
+            return cJSON_IsNumber(v) ? v->valuedouble : def;
+        };
+        auto first_num = [](cJSON* obj, const char* key, double def) -> double {
+            cJSON* arr = obj ? cJSON_GetObjectItem(obj, key) : nullptr;
+            cJSON* v = (cJSON_IsArray(arr) && cJSON_GetArraySize(arr) > 0)
+                           ? cJSON_GetArrayItem(arr, 0)
+                           : nullptr;
+            return cJSON_IsNumber(v) ? v->valuedouble : def;
+        };
+        if (cur != nullptr && cJSON_IsNumber(cJSON_GetObjectItem(cur, "temperature_2m"))) {
+            data.city = city.empty() ? "Clima local" : city;
+            data.temp = (int)std::lround(num(cur, "temperature_2m", 0));
+            data.feels = (int)std::lround(num(cur, "apparent_temperature", data.temp));
+            data.humidity = (int)std::lround(num(cur, "relative_humidity_2m", 0));
+            data.wind_kmh = (int)std::lround(num(cur, "wind_speed_10m", 0));
+            data.code = (int)std::lround(num(cur, "weather_code", 0));
+            data.temp_max = (int)std::lround(first_num(daily, "temperature_2m_max", data.temp));
+            data.temp_min = (int)std::lround(first_num(daily, "temperature_2m_min", data.temp));
+            data.rain_prob = (int)std::lround(first_num(daily, "precipitation_probability_max", 0));
+            struct tm now;
+            if (TimeValid(now)) {
+                char tbuf[16];
+                snprintf(tbuf, sizeof(tbuf), "%02d:%02d", now.tm_hour, now.tm_min);
+                data.updated_at = tbuf;
+            }
+            data.valid = true;
+        } else {
+            error = "Dados de clima inválidos";
+        }
+        cJSON_Delete(root);
+    }
+
+    std::lock_guard<std::mutex> lock(weather_mutex_);
+    if (data.valid) {
+        weather_data_ = std::move(data);
+        weather_error_.clear();
+    } else {
+        weather_error_ = error.empty() ? "Falha ao atualizar" : error;
+    }
+    weather_ready_ = true;
+}
+
+void WatchUi::ApplyWeather() {
+    WeatherData data;
+    std::string error;
+    {
+        std::lock_guard<std::mutex> lock(weather_mutex_);
+        if (!weather_ready_) {
+            return;
+        }
+        weather_ready_ = false;
+        data = weather_data_;
+        error = weather_error_;
+    }
+
+    if (weather_btn_label_) {
+        SetText(weather_btn_label_, "Atualizar");
+    }
+    if (!error.empty()) {
+        if (weather_meta_label_) {
+            SetText(weather_meta_label_, error.c_str());
+        }
+        return;
+    }
+    if (!data.valid) {
+        return;
+    }
+    weather_last_ok_us_ = esp_timer_get_time();
+
+    SetText(weather_city_label_, data.city.c_str());
+    SetTextFmt(weather_temp_label_, "%d", data.temp);
+    SetText(weather_cond_label_, WeatherCodeDesc(data.code));
+    SetTextFmt(weather_range_label_, "Máx %d° · Mín %d°", data.temp_max, data.temp_min);
+    SetTextFmt(weather_feels_label_, "%d°", data.feels);
+    SetTextFmt(weather_rain_label_, "%d%%", data.rain_prob);
+    SetTextFmt(weather_hum_label_, "%d%%", data.humidity);
+    if (!data.updated_at.empty()) {
+        SetTextFmt(weather_meta_label_, "Vento %d km/h · %s", data.wind_kmh,
+                   data.updated_at.c_str());
+    } else {
+        SetTextFmt(weather_meta_label_, "Vento %d km/h", data.wind_kmh);
+    }
+}
+
